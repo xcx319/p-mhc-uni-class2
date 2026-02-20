@@ -1,5 +1,5 @@
 """
-Training script for MunisESMCModel.
+Training script for PmhcuniModel.
 
 Usage:
     python train.py config/default.yaml --output ./output
@@ -16,16 +16,16 @@ import pytorch_lightning as pl
 from pytorch_lightning.callbacks import ModelCheckpoint
 from pytorch_lightning.strategies import DDPStrategy
 
-from munis_esmc.model import MunisESMCModel
-from munis_esmc.data import MunisESMCDataset
-from munis_esmc.utils import load_allele_sequences
+from pmhcuni.model import PmhcuniModel
+from pmhcuni.data import PmhcuniDataset
+from pmhcuni.utils import load_allele_sequences
 
 
 def main():
     # Improve Tensor Core utilization for speed (recommended for Ampere+ GPUs)
     torch.set_float32_matmul_precision("medium")
 
-    parser = argparse.ArgumentParser(description="Train MunisESMCModel")
+    parser = argparse.ArgumentParser(description="Train PmhcuniModel")
     parser.add_argument("config", type=str, help="Path to YAML config file.")
     parser.add_argument("--output", type=str, default="./output", help="Output dir.")
     parser.add_argument(
@@ -55,7 +55,7 @@ def main():
     data_cfg = dict(data_cfg)
     data_cfg.pop("allele_sequences", None)
 
-    dataset = MunisESMCDataset(
+    dataset = PmhcuniDataset(
         allele_sequences=allele_sequences or {},
         **data_cfg,
     )
@@ -64,13 +64,13 @@ def main():
 
     # ── Model ──
     model_cfg = config.get("model", {})
-    model = MunisESMCModel(
+    model = PmhcuniModel(
         allele_sequences=allele_sequences,
         **model_cfg,
     )
 
     if args.resume:
-        model = MunisESMCModel.load_from_checkpoint(
+        model = PmhcuniModel.load_from_checkpoint(
             args.resume,
             allele_sequences=allele_sequences,
             **model_cfg,
@@ -89,7 +89,7 @@ def main():
         trainer_cfg["strategy"] = DDPStrategy(find_unused_parameters=False)
 
     # Checkpoint callback
-    metric, mode = MunisESMCModel.selection_metric()
+    metric, mode = PmhcuniModel.selection_metric()
     checkpoint_cb = ModelCheckpoint(
         dirpath=os.path.join(args.output, "checkpoints"),
         monitor=metric,

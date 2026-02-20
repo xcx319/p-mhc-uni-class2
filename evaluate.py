@@ -1,5 +1,5 @@
 """
-Evaluate MunisESMCModel on the el_test.csv test set.
+Evaluate PmhcuniModel on the el_test.csv test set.
 
 Steps:
     1. Load the test set (el_test.csv) and the training set (mhc_class1_normalized.csv).
@@ -35,8 +35,8 @@ from tqdm import tqdm
 
 from esm.tokenization import EsmSequenceTokenizer
 
-from munis_esmc.model import MunisESMCModel
-from munis_esmc.utils import load_allele_sequences
+from pmhcuni.model import PmhcuniModel
+from pmhcuni.utils import load_allele_sequences
 
 # Must match data.py / predict.py
 MIN_LEN = 34
@@ -97,7 +97,7 @@ def run_predictions(
     peptides: list[str],
     mhc_names: list[str],
     allele_sequences: OrderedDict[str, str],
-    model: MunisESMCModel,
+    model: PmhcuniModel,
     device: torch.device,
     batch_size: int = 32,
     max_len: int = 15,
@@ -122,7 +122,7 @@ def run_predictions(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Evaluate MunisESMCModel on test set")
+    parser = argparse.ArgumentParser(description="Evaluate PmhcuniModel on test set")
     parser.add_argument(
         "--test_csv", type=str,
         default="dataset/el_test.csv",
@@ -223,7 +223,7 @@ def main():
     # 5. Load model
     # ──────────────────────────────────────────────
     print(f"Loading model from {args.checkpoint}...")
-    model = MunisESMCModel.load_from_checkpoint(
+    model = PmhcuniModel.load_from_checkpoint(
         args.checkpoint,
         allele_sequences=allele_sequences,
         map_location="cpu",

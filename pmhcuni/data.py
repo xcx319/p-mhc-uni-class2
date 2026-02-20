@@ -39,7 +39,7 @@ class DataView:
         return len(self.data)
 
 
-class MunisESMCDataset(pl.LightningDataModule):
+class PmhcuniDataset(pl.LightningDataModule):
     """
     PyTorch Lightning DataModule for peptide eluted-ligand data.
 

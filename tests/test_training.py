@@ -14,8 +14,8 @@ import torch
 import pytorch_lightning as pl
 from collections import OrderedDict
 
-from munis_esmc.model import MunisESMCModel
-from munis_esmc.data import MunisESMCDataset
+from pmhcuni.model import PmhcuniModel
+from pmhcuni.data import PmhcuniDataset
 
 
 # 标准氨基酸
@@ -64,7 +64,7 @@ def main():
 
         # ── 构建 DataModule ──
         print("\n📦 构建 DataModule...")
-        dataset = MunisESMCDataset(
+        dataset = PmhcuniDataset(
             path=data_path,
             allele_sequences=allele_sequences,
             batch_size=16,
@@ -85,7 +85,7 @@ def main():
 
         # ── 构建模型 ──
         print("\n🏗️  构建模型...")
-        model = MunisESMCModel(
+        model = PmhcuniModel(
             esmc_model_name="esmc_300m",
             hidden_dim=256,
             lr=1e-3,
@@ -115,7 +115,7 @@ def main():
         trainer.save_checkpoint(ckpt_path)
         print(f"   已保存 → {ckpt_path}")
 
-        loaded_model = MunisESMCModel.load_from_checkpoint(
+        loaded_model = PmhcuniModel.load_from_checkpoint(
             ckpt_path,
             allele_sequences=allele_sequences,
         )

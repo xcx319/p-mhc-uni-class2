@@ -1,7 +1,7 @@
 """
 Group-level Average Precision metric.
 
-Re-implemented standalone — no dependency on the original munis package.
+Re-implemented standalone — no dependency on the original pmhcuni package.
 """
 
 from __future__ import annotations

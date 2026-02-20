@@ -1,5 +1,5 @@
 """
-Prediction script for MunisESMCModel.
+Prediction script for PmhcuniModel.
 
 Usage:
     # Mode 1: from CSV
@@ -26,8 +26,8 @@ from tqdm import tqdm
 
 from esm.tokenization import EsmSequenceTokenizer
 
-from munis_esmc.model import MunisESMCModel, EnsembleMunisESMCModel
-from munis_esmc.utils import load_allele_sequences
+from pmhcuni.model import PmhcuniModel, EnsemblePmhcuniModel
+from pmhcuni.utils import load_allele_sequences
 
 # Pseudo-sequence truncation length (must match data.py)
 MIN_LEN = 34
@@ -76,7 +76,7 @@ def predict(
     peptides: list[str],
     mhc_names: list[str],
     allele_sequences: OrderedDict[str, str],
-    model: MunisESMCModel | EnsembleMunisESMCModel,
+    model: PmhcuniModel | EnsemblePmhcuniModel,
     device: torch.device,
     batch_size: int = 32,
     max_len: int = 15,
@@ -95,7 +95,7 @@ def predict(
             batch_peps, batch_mhcs, allele_sequences, tokenizer, max_len
         ).to(device)
 
-        if isinstance(model, EnsembleMunisESMCModel):
+        if isinstance(model, EnsemblePmhcuniModel):
             # stacked_logits: (n_models, B, 1)
             stacked_logits = model(tokens)
             # Average across models
@@ -154,11 +154,11 @@ def main(args):
 
     # Load model
     if args.checkpoint:
-        model = MunisESMCModel.load_from_checkpoint(args.checkpoint)
+        model = PmhcuniModel.load_from_checkpoint(args.checkpoint)
     else:
         # Default: 5-model ensemble
         checkpoints = [f"models/no-flanks/model{i}.ckpt" for i in range(1, 6)]
-        model = EnsembleMunisESMCModel(checkpoints)
+        model = EnsemblePmhcuniModel(checkpoints)
 
     # Predict
     preds = predict(peptides, mhc_names, allele_sequences, model, device, args.batch_size, args.max_len)
@@ -172,7 +172,7 @@ def main(args):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Munis-ESMC Prediction")
+    parser = argparse.ArgumentParser(description="pMHC-uni Prediction")
     parser.add_argument("--csv", type=str, default=None, help="CSV with 'sequence' and 'mhc' columns.")
     parser.add_argument("--peptide", type=str, default=None, help="Comma-separated peptide sequences, e.g. 'AAAAAAAAA,CCCCCCCCC'.")
     parser.add_argument("--mhc", type=str, default=None, help="Comma-separated MHC alleles, or a single allele for all peptides.")

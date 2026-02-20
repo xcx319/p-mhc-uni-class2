@@ -12,8 +12,8 @@ import pytest
 from collections import OrderedDict
 
 # ─── 确保项目包可导入 ───
-from munis_esmc.model import MunisESMCModel, EnsembleMunisESMCModel
-from munis_esmc.metrics import GroupAveragePrecision
+from pmhcuni.model import PmhcuniModel, EnsemblePmhcuniModel
+from pmhcuni.metrics import GroupAveragePrecision
 
 
 # ────────────────────────────────────────────
@@ -35,11 +35,11 @@ def test_esmc_backbone_loads():
 
 
 # ────────────────────────────────────────────
-# Test 2: MunisESMCModel 构建 + 前向传播
+# Test 2: PmhcuniModel 构建 + 前向传播
 # ────────────────────────────��───────────────
 def test_model_forward():
     """验证模型构建和前向传播。"""
-    model = MunisESMCModel(
+    model = PmhcuniModel(
         esmc_model_name="esmc_300m",
         hidden_dim=256,
         freeze_backbone=True,  # 冻结 backbone 以加速测试
@@ -72,7 +72,7 @@ def test_model_forward():
 # ────────────────────────────────────────────
 def test_model_forward_with_features():
     """验证返回特征的前向传播。"""
-    model = MunisESMCModel(
+    model = PmhcuniModel(
         esmc_model_name="esmc_300m",
         hidden_dim=256,
         freeze_backbone=True,
@@ -114,7 +114,7 @@ def test_model_forward_with_features():
 # ────────────────────────────────────────────
 def test_loss_computation():
     """验证损失计算可以正常进行。"""
-    model = MunisESMCModel(
+    model = PmhcuniModel(
         esmc_model_name="esmc_300m",
         hidden_dim=256,
         freeze_backbone=True,
@@ -141,7 +141,7 @@ def test_loss_computation():
 # ────────────────────────────────────────────
 def test_backward_pass():
     """验证梯度可以正常回传到分类头。"""
-    model = MunisESMCModel(
+    model = PmhcuniModel(
         esmc_model_name="esmc_300m",
         hidden_dim=256,
         freeze_backbone=True,  # 仅分类头有梯度
@@ -225,7 +225,7 @@ def test_metrics_bf16():
 # ────────────────────────────────────────────
 if __name__ == "__main__":
     print("=" * 60)
-    print("  Munis-ESMC 冒烟测试")
+    print("  pMHC-uni 冒烟测试")
     print("=" * 60)
     print()
 
