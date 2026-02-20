@@ -1,0 +1,11 @@
+./pytest_cache
+./output
+./results
+nohup.out
+train.log
+__pycache__/
+*.pyc
+*.egg-info/
+*.pth
+*.ckpt
+*.csv

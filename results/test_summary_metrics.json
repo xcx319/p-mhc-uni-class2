@@ -1,0 +1,12 @@
+{
+  "total_test_samples": 201094,
+  "n_leaked_removed": 23210,
+  "n_positive": 14168,
+  "n_negative": 186926,
+  "roc_auc": 0.7600648649840285,
+  "average_precision": 0.21235627545661806,
+  "accuracy": 0.2232140193143505,
+  "f1_score": 0.1499447652113343,
+  "mean_per_allele_ap": 0.24546181739926667,
+  "mean_per_allele_auc": 0.7577420298608856
+}

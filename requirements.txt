@@ -1,0 +1,8 @@
+torch>=2.0
+pytorch-lightning>=2.0
+scikit-learn
+pandas
+biopython
+pyyaml
+tqdm
+esm

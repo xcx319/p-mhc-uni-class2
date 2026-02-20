@@ -1,0 +1,26 @@
+project: munis_esmc
+
+data:
+  path: /home/xucx/data/munis_esmc/dataset/mhc_class1_normalized.csv
+  allele_sequences: /home/xucx/data/munis_esmc/dataset/mhc_class1_sequences.csv
+  batch_size: 64
+  num_workers: 2
+  min_epitope_len: 8
+  max_epitope_len: 15
+
+model:
+  esmc_model_name: "esmc_300m"    # 可选: esmc_300m, esmc_600m
+  hidden_dim: 256
+  lr: 1.0e-3
+  lr_backbone: 1.0e-5
+  weight_decay: 0
+  freeze_backbone: false
+  #load_esm_from_checkpoint: True 通过注释来实现os.environ["HF_HUB_OFFLINE"] = "1"
+  #esmc_checkpoint: "/home/xucx/.cache/huggingface/hub/models--EvolutionaryScale"
+
+trainer:
+  max_epochs: 4
+  devices: 1
+  accelerator: "gpu"
+  precision: "bf16-mixed"
+  gradient_clip_val: 10.0

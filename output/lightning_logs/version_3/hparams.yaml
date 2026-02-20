@@ -1,0 +1,8 @@
+esmc_checkpoint: null
+esmc_model_name: esmc_300m
+freeze_backbone: false
+hidden_dim: 256
+load_esm_from_checkpoint: false
+lr: 0.001
+lr_backbone: 1.0e-05
+weight_decay: 0
