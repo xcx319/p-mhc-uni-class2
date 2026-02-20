@@ -1,9 +1,9 @@
 from setuptools import setup, find_packages
 
 setup(
-    name="munis_esmc",
+    name="pmhcuni",
     version="2.0.0",
-    author="Munis-ESMC",
+    author="pMHC-uni",
     description="Epitope prediction with ESM C backbone (no-flank variant)",
     packages=find_packages(),
     python_requires=">=3.9",

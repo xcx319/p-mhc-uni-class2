@@ -1,8 +1,8 @@
-project: munis_esmc
+project: pmhcuni
 
 data:
-  path: /home/xucx/data/munis_esmc/dataset/mhc_class1_normalized.csv
-  allele_sequences: /home/xucx/data/munis_esmc/dataset/mhc_class1_sequences.csv
+  path: /home/xucx/data/pmhcuni/dataset/mhc_class1_normalized.csv
+  allele_sequences: /home/xucx/data/pmhcuni/dataset/mhc_class1_sequences.csv
   batch_size: 64
   num_workers: 2
   min_epitope_len: 8

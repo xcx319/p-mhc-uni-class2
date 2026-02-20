@@ -1,7 +1,7 @@
 """
-MunisESMCModel: Epitope-level prediction model using ESM C as backbone.
+PmhcuniModel: Epitope-level prediction model using ESM C as backbone.
 
-Replaces the original Munis model's ESM-2 backbone with ESM C (300M or 600M).
+Replaces the original model's ESM-2 backbone with ESM C (300M or 600M).
 This is the no-flank variant — only peptide sequence features are used.
 
 Architecture:
@@ -28,7 +28,7 @@ import pytorch_lightning as pl
 from esm.models.esmc import ESMC
 from esm.tokenization import EsmSequenceTokenizer
 
-from munis_esmc.metrics import GroupAveragePrecision
+from pmhcuni.metrics import GroupAveragePrecision
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -40,7 +40,7 @@ ESMC_CONFIGS = {
 }
 
 
-class MunisESMCModel(pl.LightningModule):
+class PmhcuniModel(pl.LightningModule):
     """
     Epitope eluted-ligand prediction model based on ESM C.
 
@@ -235,9 +235,9 @@ class MunisESMCModel(pl.LightningModule):
         return "val/el_avgp", "max"
 
 
-class EnsembleMunisESMCModel(nn.Module):
+class EnsemblePmhcuniModel(nn.Module):
     """
-    Ensemble wrapper: loads multiple MunisESMCModel checkpoints and
+    Ensemble wrapper: loads multiple PmhcuniModel checkpoints and
     averages their predictions.
     """
 
@@ -245,7 +245,7 @@ class EnsembleMunisESMCModel(nn.Module):
         super().__init__()
         models = []
         for ckpt in checkpoints:
-            model = MunisESMCModel.load_from_checkpoint(ckpt, map_location="cpu")
+            model = PmhcuniModel.load_from_checkpoint(ckpt, map_location="cpu")
             model.eval()
             models.append(model)
         self.models = nn.ModuleList(models)

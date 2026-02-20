@@ -1,5 +1,5 @@
 """
-Utility functions for the munis_esmc package.
+Utility functions for the pmhcuni package.
 """
 
 from __future__ import annotations
