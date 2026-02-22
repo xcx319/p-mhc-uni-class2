@@ -7,8 +7,19 @@ This is the no-flank variant — only peptide sequence features are used.
 Architecture:
     Peptide tokens
         → ESM C Backbone (frozen or fine-tuned)
-        → CLS embedding (d_model) concatenated with mask-mean pooled embedding (d_model)
-        → Classification Head: LayerNorm → Linear → GELU → Dropout → Linear → logit
+        → Pooling (mean / attention / concat of mean+max+attn)
+        → CLS embedding concatenated with pooled embedding
+        → EL head (BCEWithLogits) and/or BA head (MSE/Huber regression)
+
+Pooling modes (``pooling_mode``):
+    "mean"   — CLS + mask-mean (2 × d_model, default / backward-compat)
+    "attn"   — CLS + attention-weighted (2 × d_model)
+    "concat" — CLS + mean + max + attn (4 × d_model)
+
+Multi-task learning (``use_ba_head=True``):
+    Adds a Binding Affinity regression head sharing the same backbone.
+    EL and BA tasks can be present simultaneously in a batch; each loss is
+    computed only when the corresponding label key is present.
 
 Reference for ESM C model:
     https://github.com/evolutionaryscale/esm/blob/main/esm/models/esmc.py
@@ -39,16 +50,60 @@ ESMC_CONFIGS = {
     "esmc_600m": {"d_model": 1152, "n_heads": 18, "n_layers": 36},
 }
 
+# Valid pooling modes
+_POOLING_MODES = ("mean", "attn", "concat")
+
+
+# ──────────────────────────────────────────────────────────────────
+# Attention Pooling module
+# ──────────────────────────────────────────────────────────────────
+class AttentionPooling(nn.Module):
+    """
+    Learnable attention-weighted pooling over sequence positions.
+
+    A single linear projection maps each token embedding to a scalar score.
+    Scores are masked (PAD/EOS/BOS excluded), normalised with softmax, then
+    used to compute a weighted sum of the embeddings.
+
+    Args:
+        d_model: Embedding dimension.
+    """
+
+    def __init__(self, d_model: int) -> None:
+        super().__init__()
+        self.attn_proj = nn.Linear(d_model, 1, bias=False)
+
+    def forward(
+        self,
+        embeddings: torch.Tensor,  # (B, L, d_model)
+        mask: torch.Tensor,        # (B, L) bool, True = include
+    ) -> torch.Tensor:             # (B, d_model)
+        """
+        Args:
+            embeddings: Token embeddings of shape (B, L, d_model).
+            mask: Boolean mask of shape (B, L); True = valid position.
+
+        Returns:
+            Attention-pooled tensor of shape (B, d_model).
+        """
+        scores = self.attn_proj(embeddings).squeeze(-1)       # (B, L)
+        scores = scores.masked_fill(~mask, float("-inf"))
+        weights = torch.softmax(scores, dim=1)                # (B, L)
+        # Replace NaN arising from all-masked rows with 0 (fall back to zero vec)
+        weights = torch.nan_to_num(weights, nan=0.0)
+        return (embeddings * weights.unsqueeze(-1)).sum(dim=1)  # (B, d_model)
+
 
 class PmhcuniModel(pl.LightningModule):
     """
-    Epitope eluted-ligand prediction model based on ESM C.
+    Epitope eluted-ligand (EL) prediction model based on ESM C, with optional
+    Binding Affinity (BA) regression head for multi-task learning.
 
     No-flank mode: only uses the peptide sequence (no flanking regions).
 
     Args:
         esmc_model_name: Name of the pretrained ESM C model.
-        hidden_dim: Hidden dimension for the classification head.
+        hidden_dim: Hidden dimension for the classification/regression heads.
         lr: Learning rate for the classification head.
         lr_backbone: Learning rate for the top ESM C backbone layers.
         weight_decay: Weight decay for the optimizer.
@@ -62,6 +117,18 @@ class PmhcuniModel(pl.LightningModule):
         pos_neg_ratio: pos/neg ratio (alternative to ``pos_frac``).
         dropout: Dropout probability in the classification head.
         llrd: Layer-wise learning-rate decay factor for the backbone.
+        pooling_mode: Pooling strategy for sequence embeddings.
+            ``"mean"`` – CLS + mask-mean (2 × d_model, backward-compatible default).
+            ``"attn"`` – CLS + attention-weighted pool (2 × d_model).
+            ``"concat"`` – CLS + mean + max + attn concatenated (4 × d_model).
+        use_ba_head: Whether to add a Binding Affinity regression head.
+        loss_weight_el: Scalar weight applied to the EL loss.
+        loss_weight_ba: Scalar weight applied to the BA loss.
+        ba_loss: Loss function for BA regression; ``"mse"`` or ``"huber"``.
+        ba_label_transform: Optional transform applied to BA labels before loss.
+            ``"none"`` – identity (use raw label values).
+            ``"log"`` – natural log of the label.
+            ``"neg_log50k"`` – ``-log(label / 50000)`` (common IC50 transform).
     """
 
     def __init__(
@@ -73,16 +140,27 @@ class PmhcuniModel(pl.LightningModule):
         weight_decay: float = 0.0,
         freeze_backbone: bool = False,
         allele_sequences: Optional[OrderedDict] = None,
-        load_esm_from_checkpoint = False,
-        esmc_checkpoint: str = None,
+        load_esm_from_checkpoint=False,
+        esmc_checkpoint: Optional[str] = None,
         pos_weight: Optional[float] = None,
         pos_frac: Optional[float] = None,
         pos_neg_ratio: Optional[float] = None,
         dropout: float = 0.1,
         llrd: float = 0.9,
+        pooling_mode: str = "mean",
+        use_ba_head: bool = False,
+        loss_weight_el: float = 1.0,
+        loss_weight_ba: float = 1.0,
+        ba_loss: str = "mse",
+        ba_label_transform: str = "none",
     ):
         super().__init__()
         self.save_hyperparameters(ignore=["allele_sequences"])
+
+        if pooling_mode not in _POOLING_MODES:
+            raise ValueError(
+                f"pooling_mode must be one of {_POOLING_MODES}, got {pooling_mode!r}"
+            )
 
         self.lr = lr
         self.lr_backbone = lr_backbone
@@ -93,6 +171,12 @@ class PmhcuniModel(pl.LightningModule):
         self.esmc_checkpoint = esmc_checkpoint
         self.dropout = dropout
         self.llrd = llrd
+        self.pooling_mode = pooling_mode
+        self.use_ba_head = use_ba_head
+        self.loss_weight_el = loss_weight_el
+        self.loss_weight_ba = loss_weight_ba
+        self.ba_loss = ba_loss
+        self.ba_label_transform = ba_label_transform
 
         # ── Resolve pos_weight ──
         # Priority: explicit pos_weight > derived from pos_frac > derived from pos_neg_ratio
@@ -112,7 +196,7 @@ class PmhcuniModel(pl.LightningModule):
                 from_pretrained=esmc_checkpoint, local_files_only=True)
         else:
             self.backbone: ESMC = ESMC.from_pretrained(
-            esmc_model_name, device=torch.device("cpu"))
+                esmc_model_name, device=torch.device("cpu"))
 
         # Remove the original sequence_head (language-model head) — we don't need it
         # We keep embed + transformer for feature extraction
@@ -126,9 +210,17 @@ class PmhcuniModel(pl.LightningModule):
             for param in self.backbone.parameters():
                 param.requires_grad = False
 
-        # ── Classification head ──
-        # Input: CLS embedding (d_model) concatenated with mean embedding (d_model) → 2 * d_model
-        in_dim = 2 * self.d_model
+        # ── Attention pooling (used when pooling_mode in {"attn", "concat"}) ──
+        if pooling_mode in ("attn", "concat"):
+            self.attention_pool = AttentionPooling(self.d_model)
+
+        # ── Head input dimension ──
+        # "mean" or "attn": CLS + pooled            → 2 × d_model
+        # "concat":         CLS + mean + max + attn → 4 × d_model
+        in_dim = 4 * self.d_model if pooling_mode == "concat" else 2 * self.d_model
+
+        # ── EL classification head (BCEWithLogits) ──
+        # Named "classifier" to maintain checkpoint compatibility.
         self.classifier = nn.Sequential(
             nn.LayerNorm(in_dim),
             nn.Linear(in_dim, hidden_dim),
@@ -136,6 +228,16 @@ class PmhcuniModel(pl.LightningModule):
             nn.Dropout(p=dropout),
             nn.Linear(hidden_dim, 1),
         )
+
+        # ── BA regression head (MSE/Huber) – optional ──
+        if use_ba_head:
+            self.ba_head = nn.Sequential(
+                nn.LayerNorm(in_dim),
+                nn.Linear(in_dim, hidden_dim),
+                nn.GELU(),
+                nn.Dropout(p=dropout),
+                nn.Linear(hidden_dim, 1),
+            )
 
         # ── Metrics ──
         if allele_sequences is not None:
@@ -155,18 +257,23 @@ class PmhcuniModel(pl.LightningModule):
     # ──────────────────────────────────────────────
     def extract_features(self, sequence_tokens: torch.Tensor) -> torch.Tensor:
         """
-        Run ESM C forward and extract a combined CLS + mask-mean pooled embedding.
+        Run ESM C forward and extract a pooled feature vector.
 
-        The mask used for mean-pooling excludes:
+        The mask used for pooling excludes:
           - Position 0 (CLS/BOS token)
           - EOS token positions
           - PAD token positions
+
+        Pooling behaviour is controlled by ``self.pooling_mode``:
+          - ``"mean"``   → CLS + mask-mean  (B, 2 × d_model)
+          - ``"attn"``   → CLS + attention-pool  (B, 2 × d_model)
+          - ``"concat"`` → CLS + mean + max + attn  (B, 4 × d_model)
 
         Args:
             sequence_tokens: (B, L) token IDs including BOS/EOS.
 
         Returns:
-            feats: (B, 2 * d_model) concatenation of CLS and mean embeddings.
+            feats: (B, feat_dim) where feat_dim depends on ``pooling_mode``.
         """
         output = self.backbone(sequence_tokens=sequence_tokens)
         # output.embeddings has shape (B, L, d_model)
@@ -175,22 +282,41 @@ class PmhcuniModel(pl.LightningModule):
         # CLS embedding is always at position 0
         cls_embedding = embeddings[:, 0, :]  # (B, d_model)
 
-        # Build mask for mean-pooling: include only regular (non-special) tokens.
-        # Identify special token ids from the tokenizer.
+        # Build mask for pooling: include only regular (non-special) tokens.
         tokenizer = self.tokenizer
         pad_id = tokenizer.pad_token_id  # padding token
         eos_id = tokenizer.eos_token_id  # end-of-sequence token
 
-        # True → include in mean; exclude PAD and EOS
+        # True → include; exclude PAD, EOS, and position 0 (CLS/BOS)
         mask = (sequence_tokens != pad_id) & (sequence_tokens != eos_id)
-        mask[:, 0] = False  # always exclude position 0 (CLS/BOS)
+        mask[:, 0] = False
 
-        # Mean over included positions; fall back to CLS if all positions masked
-        mask_f = mask.unsqueeze(-1).float()          # (B, L, 1)
-        denom = mask_f.sum(dim=1).clamp(min=1.0)    # (B, 1)
-        mean_embedding = (embeddings * mask_f).sum(dim=1) / denom  # (B, d_model)
+        if self.pooling_mode == "mean":
+            mask_f = mask.unsqueeze(-1).float()         # (B, L, 1)
+            denom = mask_f.sum(dim=1).clamp(min=1.0)   # (B, 1)
+            pooled = (embeddings * mask_f).sum(dim=1) / denom  # (B, d_model)
+            feats = torch.cat([cls_embedding, pooled], dim=-1)  # (B, 2*d_model)
 
-        feats = torch.cat([cls_embedding, mean_embedding], dim=-1)  # (B, 2 * d_model)
+        elif self.pooling_mode == "attn":
+            pooled = self.attention_pool(embeddings, mask)      # (B, d_model)
+            feats = torch.cat([cls_embedding, pooled], dim=-1)  # (B, 2*d_model)
+
+        else:  # "concat": CLS + mean + max + attn → 4 * d_model
+            # Mean pooling
+            mask_f = mask.unsqueeze(-1).float()         # (B, L, 1)
+            denom = mask_f.sum(dim=1).clamp(min=1.0)   # (B, 1)
+            mean_pooled = (embeddings * mask_f).sum(dim=1) / denom  # (B, d_model)
+            # Max pooling (mask invalid positions with -inf before max, then
+            # replace any -inf result from all-masked rows with 0)
+            masked_emb = embeddings.masked_fill(~mask.unsqueeze(-1), float("-inf"))
+            max_pooled = masked_emb.max(dim=1).values   # (B, d_model)
+            max_pooled = torch.nan_to_num(max_pooled, nan=0.0, posinf=0.0, neginf=0.0)
+            # Attention pooling
+            attn_pooled = self.attention_pool(embeddings, mask)  # (B, d_model)
+            feats = torch.cat(
+                [cls_embedding, mean_pooled, max_pooled, attn_pooled], dim=-1
+            )  # (B, 4*d_model)
+
         return feats
 
     # ──────────────────────────────────────────────
@@ -200,20 +326,26 @@ class PmhcuniModel(pl.LightningModule):
         self,
         sequence_tokens: torch.Tensor,
         return_feats: bool = False,
+        task: str = "el",
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """
         Full forward pass.
 
         Args:
             sequence_tokens: (B, L) tokenized peptide sequences.
-            return_feats: If True, also return the concatenated CLS+mean features.
+            return_feats: If True, also return the pooled feature tensor.
+            task: Which head to apply; ``"el"`` (default) for EL classification,
+                ``"ba"`` for BA regression (requires ``use_ba_head=True``).
 
         Returns:
-            logits: (B, 1)
-            feats (optional): (B, 2 * d_model)
+            logits: (B, 1) — EL logits or BA predictions depending on ``task``.
+            feats (optional): (B, feat_dim) pooled features.
         """
-        feats = self.extract_features(sequence_tokens)  # (B, 2 * d_model)
-        logits = self.classifier(feats)  # (B, 1)
+        feats = self.extract_features(sequence_tokens)
+        if task == "ba" and self.use_ba_head:
+            logits = self.ba_head(feats)
+        else:
+            logits = self.classifier(feats)  # EL head (default)
 
         if return_feats:
             return logits, feats
@@ -224,7 +356,7 @@ class PmhcuniModel(pl.LightningModule):
     # ──────────────────────────────────────────────
     def compute_loss(self, logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
         """
-        Weighted binary cross-entropy loss.
+        Weighted binary cross-entropy loss (EL task).
 
         Uses ``self._pos_weight_value`` when set, placing that scalar as the
         ``pos_weight`` tensor (on the same device/dtype as *logits*).
@@ -240,6 +372,47 @@ class PmhcuniModel(pl.LightningModule):
         return F.binary_cross_entropy_with_logits(
             logits.view(-1), labels.view(-1), pos_weight=pos_weight_tensor
         )
+
+    def _transform_ba_label(self, ba_label: torch.Tensor) -> torch.Tensor:
+        """
+        Apply the configured label transform to raw BA labels.
+
+        Transforms:
+            ``"none"``      — identity (returns label as float).
+            ``"log"``       — natural logarithm of the label.
+            ``"neg_log50k"``— ``-log(label / 50000)`` (typical IC50 transform).
+
+        Args:
+            ba_label: Raw BA label tensor.
+
+        Returns:
+            Transformed label tensor (float32).
+        """
+        x = ba_label.float()
+        if self.ba_label_transform == "log":
+            return torch.log(x.clamp(min=1e-8))
+        if self.ba_label_transform == "neg_log50k":
+            return -torch.log(x.clamp(min=1e-8) / 50000.0)
+        return x  # "none"
+
+    def compute_ba_loss(
+        self, ba_logits: torch.Tensor, ba_labels: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Regression loss for the BA head (MSE or Huber).
+
+        Args:
+            ba_logits: Predicted BA values (B, 1) or (B,).
+            ba_labels: Ground-truth BA values (already transformed).
+
+        Returns:
+            Scalar loss tensor.
+        """
+        pred = ba_logits.view(-1)
+        tgt = ba_labels.view(-1)
+        if self.ba_loss == "huber":
+            return F.huber_loss(pred, tgt)
+        return F.mse_loss(pred, tgt)
 
     # ──────────────────────────────────────────────
     # Training / Validation steps
@@ -303,22 +476,59 @@ class PmhcuniModel(pl.LightningModule):
 
     def training_step(self, batch: dict, batch_idx: int) -> torch.Tensor:
         if "bag_mask" in batch:
-            # Stage-2: MIL winner-takes-all for MA; direct BCE for SA
+            # Stage-2: MIL winner-takes-all for MA; direct BCE for SA (EL task)
             loss = self._mil_loss(batch)
-        else:
-            # Stage-1: standard SA training
-            logits = self.forward(batch["sequence_tokens"])
-            loss = self.compute_loss(logits, batch["label"])
-        self.log("train/loss", loss, prog_bar=True)
-        return loss
+            self.log("train/loss", loss, prog_bar=True)
+            return loss
+
+        # Stage-1 / BA training: compute shared features once
+        feats = self.extract_features(batch["sequence_tokens"])
+        total_loss = torch.tensor(0.0, device=self.device, dtype=feats.dtype)
+
+        has_el = "label" in batch
+        has_ba = self.use_ba_head and "ba_label" in batch
+
+        if not has_el and not has_ba:
+            raise ValueError(
+                "training_step received a batch with neither 'label' (EL) nor "
+                "'ba_label' (BA). Check your data pipeline."
+            )
+
+        # EL loss (present when batch contains binary EL labels)
+        if has_el:
+            el_logits = self.classifier(feats)
+            el_loss = self.compute_loss(el_logits, batch["label"])
+            total_loss = total_loss + self.loss_weight_el * el_loss
+            self.log("train/el_loss", el_loss)
+
+        # BA loss (present when batch contains BA regression labels)
+        if has_ba:
+            ba_logits = self.ba_head(feats)
+            ba_label = self._transform_ba_label(batch["ba_label"])
+            ba_loss = self.compute_ba_loss(ba_logits, ba_label)
+            total_loss = total_loss + self.loss_weight_ba * ba_loss
+            self.log("train/ba_loss", ba_loss)
+
+        self.log("train/loss", total_loss, prog_bar=True)
+        return total_loss
 
     def validation_step(self, batch: dict, batch_idx: int) -> None:
-        logits = self(batch["sequence_tokens"])
-        loss = self.compute_loss(logits, batch["label"])
-        self.log("val/loss", loss, prog_bar=True)
+        feats = self.extract_features(batch["sequence_tokens"])
 
-        preds = torch.sigmoid(logits[:, 0])
-        self.el_avgp(preds, batch["label"].long(), batch["groups"])
+        # EL metrics (standard path — batch always has "label" during EL validation)
+        if "label" in batch:
+            el_logits = self.classifier(feats)
+            loss = self.compute_loss(el_logits, batch["label"])
+            self.log("val/loss", loss, prog_bar=True)
+            preds = torch.sigmoid(el_logits[:, 0])
+            self.el_avgp(preds, batch["label"].long(), batch["groups"])
+
+        # BA metrics (optional — only when BA head is enabled and batch has ba_label)
+        if self.use_ba_head and "ba_label" in batch:
+            ba_logits = self.ba_head(feats)
+            ba_label = self._transform_ba_label(batch["ba_label"])
+            ba_loss = self.compute_ba_loss(ba_logits, ba_label)
+            self.log("val/ba_loss", ba_loss)
 
     def on_validation_epoch_end(self) -> None:
         try:
@@ -412,6 +622,9 @@ class EnsemblePmhcuniModel(nn.Module):
     """
     Ensemble wrapper: loads multiple PmhcuniModel checkpoints and
     averages their predictions.
+
+    Args:
+        checkpoints: List of paths to ``PmhcuniModel`` checkpoint files.
     """
 
     def __init__(self, checkpoints: list[str]):
@@ -429,12 +642,26 @@ class EnsemblePmhcuniModel(nn.Module):
         self,
         sequence_tokens: torch.Tensor,
         return_feats: bool = False,
+        task: str = "el",
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """
+        Average logits across all ensemble members.
+
+        Args:
+            sequence_tokens: (B, L) tokenized peptide sequences.
+            return_feats: If True, also return stacked per-model features.
+            task: ``"el"`` (default) for EL classification logits,
+                ``"ba"`` for BA regression predictions.
+
+        Returns:
+            stacked_logits: (n_models, B, 1) raw per-model logits.
+            stacked_feats (optional): (n_models, B, feat_dim) per-model features.
+        """
         all_logits = []
         all_feats = []
 
         for model in self.models:
-            logits, feats = model(sequence_tokens, return_feats=True)
+            logits, feats = model(sequence_tokens, return_feats=True, task=task)
             all_logits.append(logits)
             all_feats.append(feats)
 
