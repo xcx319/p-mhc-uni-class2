@@ -244,9 +244,71 @@ class PmhcuniModel(pl.LightningModule):
     # ──────────────────────────────────────────────
     # Training / Validation steps
     # ──────────────────────────────────────────────
+    def _mil_loss(self, batch: dict) -> torch.Tensor:
+        """
+        Winner-takes-all MIL loss for stage-2 combined SA + MA batches.
+
+        For SA samples (is_sa=True):  use the single candidate logit directly.
+        For MA samples (is_sa=False): apply bag_mask, select winner via argmax,
+                                      compute BCE on the winner logit vs label.
+
+        Args:
+            batch: dict with keys
+                ``sequence_tokens`` (B, K_max, L),
+                ``bag_mask``        (B, K_max),
+                ``label``           (B,),
+                ``is_sa``           (B,).
+
+        Returns:
+            Scalar loss tensor.
+        """
+        seq_tokens = batch["sequence_tokens"]   # (B, K_max, L)
+        bag_mask   = batch["bag_mask"]          # (B, K_max)
+        labels     = batch["label"]             # (B,)
+        is_sa      = batch["is_sa"]             # (B,)
+
+        B, K_max, L = seq_tokens.shape
+
+        # ── Forward pass: reshape to (B*K_max, L), then back to (B, K_max) ──
+        logits_flat = self.forward(seq_tokens.view(B * K_max, L))   # (B*K_max, 1)
+        logits = logits_flat.view(B, K_max)                         # (B, K_max)
+
+        # ── Mask invalid candidates with -inf ──
+        logits_masked = logits.clone()
+        logits_masked[~bag_mask] = float("-inf")
+
+        # ── Gather per-sample logits ──
+        all_logits: list[torch.Tensor] = []
+        all_labels: list[torch.Tensor] = []
+
+        # SA: use candidate index 0
+        if is_sa.any():
+            all_logits.append(logits[is_sa, 0])
+            all_labels.append(labels[is_sa])
+
+        # MA: winner-takes-all (argmax over masked logits)
+        ma_mask = ~is_sa
+        if ma_mask.any():
+            ma_logits = logits_masked[ma_mask]                          # (n_ma, K_max)
+            winner_idx = ma_logits.argmax(dim=1)                        # (n_ma,)
+            winner_logits = ma_logits.gather(
+                1, winner_idx.unsqueeze(1)
+            ).squeeze(1)                                                 # (n_ma,)
+            all_logits.append(winner_logits)
+            all_labels.append(labels[ma_mask])
+
+        combined_logits = torch.cat(all_logits)
+        combined_labels = torch.cat(all_labels)
+        return self.compute_loss(combined_logits, combined_labels)
+
     def training_step(self, batch: dict, batch_idx: int) -> torch.Tensor:
-        logits = self.forward(batch["sequence_tokens"])
-        loss = self.compute_loss(logits, batch["label"])
+        if "bag_mask" in batch:
+            # Stage-2: MIL winner-takes-all for MA; direct BCE for SA
+            loss = self._mil_loss(batch)
+        else:
+            # Stage-1: standard SA training
+            logits = self.forward(batch["sequence_tokens"])
+            loss = self.compute_loss(logits, batch["label"])
         self.log("train/loss", loss, prog_bar=True)
         return loss
 

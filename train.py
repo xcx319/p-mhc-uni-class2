@@ -17,7 +17,7 @@ from pytorch_lightning.callbacks import ModelCheckpoint
 from pytorch_lightning.strategies import DDPStrategy
 
 from pmhcuni.model import PmhcuniModel
-from pmhcuni.data import PmhcuniDataset
+from pmhcuni.data import PmhcuniDataset, Stage2DataModule
 from pmhcuni.utils import load_allele_sequences
 
 
@@ -55,10 +55,27 @@ def main():
     data_cfg = dict(data_cfg)
     data_cfg.pop("allele_sequences", None)
 
-    dataset = PmhcuniDataset(
-        allele_sequences=allele_sequences or {},
-        **data_cfg,
-    )
+    # Detect stage: if both sa_path and ma_path are present → stage-2
+    sa_path = data_cfg.pop("sa_path", None)
+    ma_path = data_cfg.pop("ma_path", None)
+
+    if sa_path and ma_path:
+        # Stage-2: combined SA + MA training
+        dataset = Stage2DataModule(
+            sa_path=sa_path,
+            ma_path=ma_path,
+            allele_sequences=allele_sequences or {},
+            **data_cfg,
+        )
+    else:
+        # Stage-1 (or SA-only): use existing PmhcuniDataset
+        # Remove stage-2-only keys that PmhcuniDataset doesn't accept
+        data_cfg.pop("sa_repeat", None)
+        data_cfg.pop("k_max", None)
+        dataset = PmhcuniDataset(
+            allele_sequences=allele_sequences or {},
+            **data_cfg,
+        )
     dataset.prepare_data()
     dataset.setup()
 

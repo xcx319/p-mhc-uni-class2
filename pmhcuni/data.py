@@ -176,3 +176,368 @@ class PmhcuniDataset(pl.LightningDataModule):
             num_workers=self.num_workers,
             pin_memory=self.pin_memory,
             )
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Stage-2: Multi-Allele (MA) bag datasets + combined DataModule
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _encode_pair(
+    pep_seq: str,
+    mhc_seq: str,
+    tokenizer: EsmSequenceTokenizer,
+    cls_id: int,
+    chain_break_id: int,
+    eos_id: int,
+    pad_id: int,
+    max_epitope_len: int,
+) -> torch.Tensor:
+    """Encode a (peptide, MHC) pair into a fixed-length token tensor."""
+    pep_tokens = tokenizer.encode(pep_seq, add_special_tokens=False)
+    mhc_tokens = tokenizer.encode(mhc_seq[:MIN_LEN], add_special_tokens=False)
+    pad_len = max_epitope_len - len(pep_seq)
+    full_seq = (
+        [cls_id]
+        + mhc_tokens
+        + [chain_break_id]
+        + pep_tokens
+        + [eos_id]
+        + [pad_id] * pad_len
+    )
+    return torch.tensor(full_seq, dtype=torch.long)
+
+
+class BagDataset(torch.utils.data.Dataset):
+    """
+    Dataset that yields bag-shaped samples for MIL training.
+
+    Each sample is a peptide with one or more candidate MHC alleles.
+    For SA data (single allele), the bag has K=1.
+    For MA data (multiple alleles), the bag has K = min(len(alleles), k_max).
+
+    All bags are zero-padded to ``k_max`` candidates along the K dimension.
+
+    Args:
+        records: List of dicts with keys ``sequence``, ``mhc``, ``label``.
+            For SA records ``mhc`` is a single allele name.
+            For MA records ``mhc`` is a comma-separated list of allele names.
+        allele_sequences: Ordered dict mapping allele name → pseudo-sequence.
+        tokenizer: ESM C sequence tokenizer.
+        k_max: Maximum number of candidates per bag (truncation/padding bound).
+        min_epitope_len: Minimum peptide length (inclusive).
+        max_epitope_len: Maximum peptide length (inclusive).
+        is_sa: If True, treat each record as SA (K=1, single allele in ``mhc``).
+    """
+
+    def __init__(
+        self,
+        records: list[dict],
+        allele_sequences: OrderedDict[str, str],
+        tokenizer: EsmSequenceTokenizer,
+        k_max: int,
+        min_epitope_len: int = 8,
+        max_epitope_len: int = 15,
+        is_sa: bool = False,
+    ):
+        self.allele_sequences = allele_sequences
+        self.tokenizer = tokenizer
+        self.pad_id = tokenizer.pad_token_id
+        self.cls_id = tokenizer.cls_token_id
+        self.eos_id = tokenizer.eos_token_id
+        self.chain_break_id = tokenizer.chain_break_token_id
+        self.k_max = k_max
+        self.max_epitope_len = max_epitope_len
+        self.is_sa = is_sa
+
+        self.samples: list[dict] = []
+        for row in records:
+            pep = row["sequence"]
+            if not (min_epitope_len <= len(pep) <= max_epitope_len):
+                continue
+            # Parse alleles: SA has a single name; MA has comma-separated names
+            if is_sa:
+                alleles_raw = [row["mhc"].strip()]
+            else:
+                alleles_raw = [a.strip() for a in row["mhc"].split(",")]
+            # Keep only alleles present in allele_sequences
+            alleles = [a for a in alleles_raw if a in allele_sequences]
+            if not alleles:
+                continue
+            # Truncate to k_max
+            alleles = alleles[:k_max]
+            label = float(row.get("label", 1.0))
+            self.samples.append({"sequence": pep, "alleles": alleles, "label": label})
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, idx: int) -> dict:
+        sample = self.samples[idx]
+        pep_seq = sample["sequence"]
+        alleles = sample["alleles"]
+        label = sample["label"]
+        k = len(alleles)
+
+        # Build per-candidate token tensors: (K, L)
+        candidate_tokens = []
+        for allele in alleles:
+            mhc_seq = self.allele_sequences[allele]
+            tokens = _encode_pair(
+                pep_seq, mhc_seq,
+                self.tokenizer,
+                self.cls_id, self.chain_break_id, self.eos_id, self.pad_id,
+                self.max_epitope_len,
+            )
+            candidate_tokens.append(tokens)
+
+        bag_tokens = torch.stack(candidate_tokens, dim=0)  # (K, L)
+        K, L = bag_tokens.shape
+
+        # Pad K dimension to k_max
+        if K < self.k_max:
+            padding = torch.full((self.k_max - K, L), self.pad_id, dtype=torch.long)
+            bag_tokens = torch.cat([bag_tokens, padding], dim=0)  # (k_max, L)
+
+        # Mask: True for valid (non-padded) candidates
+        bag_mask = torch.zeros(self.k_max, dtype=torch.bool)
+        bag_mask[:k] = True
+
+        return {
+            "sequence_tokens": bag_tokens,          # (k_max, L)
+            "bag_mask": bag_mask,                   # (k_max,)
+            "label": torch.tensor(label, dtype=torch.float),
+            "is_sa": torch.tensor(self.is_sa, dtype=torch.bool),
+        }
+
+
+class CombinedBagDataset(torch.utils.data.Dataset):
+    """
+    Combines an SA ``BagDataset`` and an MA ``BagDataset`` into a single dataset.
+
+    SA samples are repeated ``sa_repeat`` times to upsample them relative to MA.
+
+    Args:
+        sa_dataset: BagDataset built from SA records (is_sa=True, k_max=k_max).
+        ma_dataset: BagDataset built from MA records (is_sa=False, k_max=k_max).
+        sa_repeat: Number of times to repeat each SA sample (≥1).
+    """
+
+    def __init__(
+        self,
+        sa_dataset: BagDataset,
+        ma_dataset: BagDataset,
+        sa_repeat: int = 1,
+    ):
+        self.sa_dataset = sa_dataset
+        self.ma_dataset = ma_dataset
+        # Build flat index list: (source, original_index)
+        sa_items = [("sa", i) for _ in range(max(1, sa_repeat)) for i in range(len(sa_dataset))]
+        ma_items = [("ma", i) for i in range(len(ma_dataset))]
+        self._items: list[tuple[str, int]] = sa_items + ma_items
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __getitem__(self, idx: int) -> dict:
+        source, i = self._items[idx]
+        if source == "sa":
+            return self.sa_dataset[i]
+        return self.ma_dataset[i]
+
+
+def bag_collate_fn(batch: list[dict]) -> dict:
+    """
+    Collate a list of bag samples into a padded batch.
+
+    Returns a dict with:
+        sequence_tokens : LongTensor  (B, K_max, L)
+        bag_mask        : BoolTensor  (B, K_max)
+        label           : FloatTensor (B,)
+        is_sa           : BoolTensor  (B,)
+    """
+    return {
+        "sequence_tokens": torch.stack([s["sequence_tokens"] for s in batch]),
+        "bag_mask": torch.stack([s["bag_mask"] for s in batch]),
+        "label": torch.stack([s["label"] for s in batch]),
+        "is_sa": torch.stack([s["is_sa"] for s in batch]),
+    }
+
+
+class Stage2DataModule(pl.LightningDataModule):
+    """
+    PyTorch Lightning DataModule for stage-2 combined SA + MA training.
+
+    SA records are treated as bags with K=1 and upsampled ``sa_repeat`` times.
+    MA records are bags with up to ``k_max`` candidate alleles.
+    Training uses the ``bag_collate_fn`` so batches have shape (B, K_max, L).
+    Validation uses the SA split only (standard per-allele AP metric).
+
+    Args:
+        sa_path: Path to SA CSV (columns: sequence, mhc, label).
+        ma_path: Path to MA CSV (columns: sequence, mhc [comma-sep list], label).
+        allele_sequences: Ordered dict mapping allele name → pseudo-sequence.
+        batch_size: Batch size.
+        num_workers: Number of DataLoader workers.
+        pin_memory: Whether to pin CUDA memory.
+        min_epitope_len: Minimum peptide length.
+        max_epitope_len: Maximum peptide length.
+        sa_repeat: SA upsampling factor (each SA sample repeated this many times).
+        k_max: Maximum number of candidate alleles per bag.
+    """
+
+    def __init__(
+        self,
+        sa_path: str,
+        ma_path: str,
+        allele_sequences: OrderedDict[str, str],
+        batch_size: int = 64,
+        num_workers: int = 2,
+        pin_memory: bool = True,
+        min_epitope_len: int = 8,
+        max_epitope_len: int = 15,
+        sa_repeat: int = 1,
+        k_max: int = 6,
+    ):
+        super().__init__()
+        self.batch_size = batch_size
+        self.num_workers = num_workers
+        self.pin_memory = pin_memory
+        self.min_epitope_len = min_epitope_len
+        self.max_epitope_len = max_epitope_len
+        self.sa_repeat = sa_repeat
+        self.k_max = k_max
+
+        self.tokenizer = EsmSequenceTokenizer()
+        self.allele_sequences = allele_sequences
+
+        # ── Load SA data ──
+        with open(sa_path, "r") as f:
+            sa_raw = list(csv.DictReader(f))
+
+        sa_filtered = [
+            s for s in sa_raw
+            if min_epitope_len <= len(s["sequence"]) <= max_epitope_len
+        ]
+        self._sa_train, self._sa_val = train_test_split(
+            sa_filtered, test_size=0.05, random_state=42
+        )
+
+        # ── Load MA data ──
+        with open(ma_path, "r") as f:
+            ma_raw = list(csv.DictReader(f))
+
+        self._ma_train = [
+            s for s in ma_raw
+            if min_epitope_len <= len(s["sequence"]) <= max_epitope_len
+        ]
+
+        print(f"Stage2 SA train: {len(self._sa_train)}, val: {len(self._sa_val)}")
+        print(f"Stage2 MA train: {len(self._ma_train)}")
+
+        # ── Allele group map (for SA validation metrics) ──
+        self.group_map = OrderedDict(
+            (i, k) for i, k in enumerate(allele_sequences.keys())
+        )
+        self.group_map_inv = OrderedDict(
+            (k, i) for i, k in self.group_map.items()
+        )
+
+    # ──────────────────────────────────────────────
+    # DataModule interface
+    # ──────────────────────────────────────────────
+    def prepare_data(self) -> None:
+        pass
+
+    def setup(self, stage: str | None = None) -> None:
+        common_kw = dict(
+            allele_sequences=self.allele_sequences,
+            tokenizer=self.tokenizer,
+            k_max=self.k_max,
+            min_epitope_len=self.min_epitope_len,
+            max_epitope_len=self.max_epitope_len,
+        )
+        sa_train_ds = BagDataset(self._sa_train, is_sa=True, **common_kw)
+        ma_train_ds = BagDataset(self._ma_train, is_sa=False, **common_kw)
+        self._train_ds = CombinedBagDataset(sa_train_ds, ma_train_ds, sa_repeat=self.sa_repeat)
+
+        # Validation: SA only, using SA process method (flat, with groups)
+        self._val_ds = _SaValDataset(
+            self._sa_val,
+            allele_sequences=self.allele_sequences,
+            tokenizer=self.tokenizer,
+            group_map_inv=self.group_map_inv,
+            min_epitope_len=self.min_epitope_len,
+            max_epitope_len=self.max_epitope_len,
+        )
+
+    def train_dataloader(self):
+        return torch.utils.data.DataLoader(
+            self._train_ds,
+            batch_size=self.batch_size,
+            shuffle=True,
+            num_workers=self.num_workers,
+            pin_memory=self.pin_memory,
+            collate_fn=bag_collate_fn,
+        )
+
+    def val_dataloader(self):
+        return torch.utils.data.DataLoader(
+            self._val_ds,
+            batch_size=self.batch_size,
+            shuffle=False,
+            num_workers=self.num_workers,
+            pin_memory=self.pin_memory,
+        )
+
+
+class _SaValDataset(torch.utils.data.Dataset):
+    """SA validation dataset that returns flat (non-bag) samples with group IDs."""
+
+    def __init__(
+        self,
+        records: list[dict],
+        allele_sequences: OrderedDict[str, str],
+        tokenizer: EsmSequenceTokenizer,
+        group_map_inv: OrderedDict[str, int],
+        min_epitope_len: int = 8,
+        max_epitope_len: int = 15,
+    ):
+        self.allele_sequences = allele_sequences
+        self.tokenizer = tokenizer
+        self.group_map_inv = group_map_inv
+        self.max_epitope_len = max_epitope_len
+        self.pad_id = tokenizer.pad_token_id
+        self.cls_id = tokenizer.cls_token_id
+        self.eos_id = tokenizer.eos_token_id
+        self.chain_break_id = tokenizer.chain_break_token_id
+
+        self.samples = [
+            r for r in records
+            if (
+                min_epitope_len <= len(r["sequence"]) <= max_epitope_len
+                and r["mhc"].strip() in allele_sequences
+            )
+        ]
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, idx: int) -> dict:
+        row = self.samples[idx]
+        pep_seq = row["sequence"]
+        mhc_name = row["mhc"].strip()
+        mhc_seq = self.allele_sequences[mhc_name]
+        label = float(row["label"])
+
+        tokens = _encode_pair(
+            pep_seq, mhc_seq,
+            self.tokenizer,
+            self.cls_id, self.chain_break_id, self.eos_id, self.pad_id,
+            self.max_epitope_len,
+        )
+        group_idx = self.group_map_inv.get(mhc_name, -1)
+        return {
+            "sequence_tokens": tokens,
+            "label": torch.tensor(label, dtype=torch.float),
+            "groups": torch.tensor(group_idx, dtype=torch.long),
+        }

@@ -115,7 +115,22 @@ pip install -e .
 | `mhc` | MHC 等位基因名称（如 `HLA-A*02:01`） |
 | `label` | 标签（1 = 阳性结合，0 = 阴性） |
 
-### 等位基因伪序列文件
+### MA（多等位基因）训练数据
+
+MA（Multi-Allele）EL 数据用于 Stage-2 联合训练，CSV 格式：
+
+| 列名 | 说明 |
+|------|------|
+| `sequence` | 肽段氨基酸序列 |
+| `mhc` | 候选 MHC 等位基因，**逗号分隔**（如 `HLA-A*02:01,HLA-B*07:02`） |
+| `label` | 标签（MA 数据始终为 `1`） |
+
+示例：
+```csv
+sequence,mhc,label
+SIINFEKL,"HLA-A0201,HLA-B0702",1
+GILGFVFTL,"HLA-A0201,HLA-B0702,HLA-A0101",1
+```
 
 CSV 格式，包含两列：
 
@@ -130,10 +145,31 @@ CSV 格式，包含两列：
 
 ### 训练
 
+**Stage-1（SA 单等位基因训练）**：
+
 使用 YAML 配置文件启动训练：
 
 ```bash
 python train.py config/default.yaml --output ./output
+```
+
+**Stage-2（SA + MA 联合训练，从 checkpoint 恢复）**：
+
+```bash
+# 在 config 中设置 sa_path、ma_path、sa_repeat、k_max，然后：
+python train.py config/stage2.yaml --output ./output --resume ./output/checkpoints/last.ckpt
+```
+
+Stage-2 配置示例（`config/stage2.yaml`）：
+
+```yaml
+data:
+  sa_path: /path/to/sa_train.csv
+  ma_path: /path/to/ma_train.csv
+  allele_sequences: /path/to/allele_sequences.csv
+  batch_size: 64
+  sa_repeat: 3    # 将每条 SA 样本重复 3 次，平衡 SA:MA 比例
+  k_max: 6        # 每个 bag 的最大候选等位基因数
 ```
 
 **可选参数**：
@@ -235,10 +271,14 @@ trainer:
 
 | 分类 | 参数 | 说明 |
 |------|------|------|
-| **数据** | `path` | 训练数据 CSV 路径 |
+| **数据 (Stage-1)** | `path` | SA 训练数据 CSV 路径 |
 | | `allele_sequences` | 等位基因伪序列文件路径 |
 | | `batch_size` | 批量大小 |
 | | `min_epitope_len` / `max_epitope_len` | 肽段长度过滤范围 |
+| **数据 (Stage-2)** | `sa_path` | SA CSV 路径（`path` 的替代，启用 Stage-2） |
+| | `ma_path` | MA CSV 路径（逗号分隔等位基因列表） |
+| | `sa_repeat` | SA 样本重复倍数（SA 上采样，默认 1） |
+| | `k_max` | 每个 bag 的最大候选等位基因数（默认 6） |
 | **模型** | `esmc_model_name` | ESM C 模型版本（`esmc_300m` 或 `esmc_600m`） |
 | | `hidden_dim` | 分类头隐藏层维度 |
 | | `lr` / `lr_backbone` | 分类头 / 骨干网络学习率 |
