@@ -4,6 +4,8 @@ Unit tests for the new model features:
   - pooling_mode validation
   - _transform_ba_label
   - compute_ba_loss
+  - affinity/affinity_mask batch handling in training/validation steps
+  - lable/label column compatibility in data loading
 
 These tests do NOT require the ESM C backbone to be downloaded.
 
@@ -11,8 +13,13 @@ Run:
     pytest tests/test_new_features.py -v
 """
 
+import csv
+import os
+import tempfile
+
 import torch
 import pytest
+from collections import OrderedDict
 
 from pmhcuni.model import AttentionPooling, _POOLING_MODES, PmhcuniModel
 
@@ -160,3 +167,122 @@ def test_compute_ba_loss_accepts_batched_logits():
         m = _FakeModel(ba_loss=loss_type)
         loss = PmhcuniModel.compute_ba_loss(m, pred, tgt)
         assert abs(loss.item()) < 1e-6, f"{loss_type}: perfect prediction should give ~0"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Data loading: lable/label column compatibility and affinity handling
+# ─────────────────────────────────────────────────────────────────────────────
+
+ALLELE_SEQS = OrderedDict({
+    # 24-char prefix + 10 'A' padding to reach a realistic pseudo-sequence length
+    "HLA-A0201": "MAVMAPRTLLLLLSGALALTQTWA" + "A" * 10,
+})
+
+
+def _write_csv(path: str, rows: list, fieldnames: list) -> None:
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def test_pmhcuni_dataset_lable_column():
+    """PmhcuniDataset reads EL labels from 'lable' column (user's spelling)."""
+    from pmhcuni.data import PmhcuniDataset
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = os.path.join(tmpdir, "data.csv")
+        _write_csv(path, [
+            {"sequence": "SIINFEKL", "mhc": "HLA-A0201", "lable": "1"},
+            {"sequence": "GILGFVFTL", "mhc": "HLA-A0201", "lable": "0"},
+        ] * 25, fieldnames=["sequence", "mhc", "lable"])
+
+        dm = PmhcuniDataset(
+            path=path,
+            allele_sequences=ALLELE_SEQS,
+            batch_size=4,
+            num_workers=0,
+        )
+        assert dm._label_col == "lable"
+        dm.setup()
+        batch = next(iter(dm.train_dataloader()))
+        assert "label" in batch
+        assert batch["label"].shape[0] > 0
+        assert not torch.isnan(batch["label"]).any()
+
+
+def test_pmhcuni_dataset_label_column_fallback():
+    """PmhcuniDataset falls back to 'label' column when 'lable' is absent."""
+    from pmhcuni.data import PmhcuniDataset
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = os.path.join(tmpdir, "data.csv")
+        _write_csv(path, [
+            {"sequence": "SIINFEKL", "mhc": "HLA-A0201", "label": "1"},
+            {"sequence": "GILGFVFTL", "mhc": "HLA-A0201", "label": "0"},
+        ] * 25, fieldnames=["sequence", "mhc", "label"])
+
+        dm = PmhcuniDataset(
+            path=path,
+            allele_sequences=ALLELE_SEQS,
+            batch_size=4,
+            num_workers=0,
+        )
+        assert dm._label_col == "label"
+        dm.setup()
+        batch = next(iter(dm.train_dataloader()))
+        assert "label" in batch
+
+
+def test_pmhcuni_dataset_affinity_present():
+    """PmhcuniDataset produces affinity and affinity_mask when affinity column exists."""
+    from pmhcuni.data import PmhcuniDataset
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = os.path.join(tmpdir, "data.csv")
+        rows = [
+            {"sequence": "SIINFEKL", "mhc": "HLA-A0201", "lable": "1", "affinity": "0.8"},
+            {"sequence": "GILGFVFTL", "mhc": "HLA-A0201", "lable": "0", "affinity": ""},
+        ] * 25
+        _write_csv(path, rows, fieldnames=["sequence", "mhc", "lable", "affinity"])
+
+        dm = PmhcuniDataset(
+            path=path,
+            allele_sequences=ALLELE_SEQS,
+            batch_size=50,
+            num_workers=0,
+        )
+        assert dm._has_affinity is True
+        dm.setup()
+        batch = next(iter(dm.train_dataloader()))
+        assert "affinity" in batch, "batch must contain 'affinity' key"
+        assert "affinity_mask" in batch, "batch must contain 'affinity_mask' key"
+        assert batch["affinity"].dtype == torch.float32
+        assert batch["affinity_mask"].dtype == torch.bool
+        # Some samples have affinity (0.8), some don't (empty → mask=False)
+        assert batch["affinity_mask"].any(), "at least one sample should have affinity"
+        assert not batch["affinity_mask"].all(), "at least one sample should lack affinity"
+
+
+def test_pmhcuni_dataset_no_affinity_column():
+    """PmhcuniDataset omits affinity/affinity_mask when affinity column is absent."""
+    from pmhcuni.data import PmhcuniDataset
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = os.path.join(tmpdir, "data.csv")
+        _write_csv(path, [
+            {"sequence": "SIINFEKL", "mhc": "HLA-A0201", "label": "1"},
+            {"sequence": "GILGFVFTL", "mhc": "HLA-A0201", "label": "0"},
+        ] * 25, fieldnames=["sequence", "mhc", "label"])
+
+        dm = PmhcuniDataset(
+            path=path,
+            allele_sequences=ALLELE_SEQS,
+            batch_size=4,
+            num_workers=0,
+        )
+        assert dm._has_affinity is False
+        dm.setup()
+        batch = next(iter(dm.train_dataloader()))
+        assert "affinity" not in batch
+        assert "affinity_mask" not in batch
