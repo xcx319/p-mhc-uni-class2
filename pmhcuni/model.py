@@ -7,8 +7,8 @@ This is the no-flank variant — only peptide sequence features are used.
 Architecture:
     Peptide tokens
         → ESM C Backbone (frozen or fine-tuned)
-        → CLS token embedding (d_model)
-        → Classification Head: Linear → ReLU → Linear → logit
+        → CLS embedding (d_model) concatenated with mask-mean pooled embedding (d_model)
+        → Classification Head: LayerNorm → Linear → GELU → Dropout → Linear → logit
 
 Reference for ESM C model:
     https://github.com/evolutionaryscale/esm/blob/main/esm/models/esmc.py
@@ -50,10 +50,18 @@ class PmhcuniModel(pl.LightningModule):
         esmc_model_name: Name of the pretrained ESM C model.
         hidden_dim: Hidden dimension for the classification head.
         lr: Learning rate for the classification head.
-        lr_backbone: Learning rate for the ESM C backbone.
+        lr_backbone: Learning rate for the top ESM C backbone layers.
         weight_decay: Weight decay for the optimizer.
         freeze_backbone: Whether to freeze the ESM C backbone entirely.
         allele_sequences: Ordered dict mapping allele name → sequence (for metrics).
+        pos_weight: Positive-class weight for weighted BCE loss.  When None,
+            a default is computed from ``pos_frac`` / ``pos_neg_ratio`` if
+            provided; otherwise the loss is unweighted.
+        pos_frac: Fraction of positives in the training set (used to derive
+            ``pos_weight`` automatically when ``pos_weight`` is None).
+        pos_neg_ratio: pos/neg ratio (alternative to ``pos_frac``).
+        dropout: Dropout probability in the classification head.
+        llrd: Layer-wise learning-rate decay factor for the backbone.
     """
 
     def __init__(
@@ -67,6 +75,11 @@ class PmhcuniModel(pl.LightningModule):
         allele_sequences: Optional[OrderedDict] = None,
         load_esm_from_checkpoint = False,
         esmc_checkpoint: str = None,
+        pos_weight: Optional[float] = None,
+        pos_frac: Optional[float] = None,
+        pos_neg_ratio: Optional[float] = None,
+        dropout: float = 0.1,
+        llrd: float = 0.9,
     ):
         super().__init__()
         self.save_hyperparameters(ignore=["allele_sequences"])
@@ -78,6 +91,19 @@ class PmhcuniModel(pl.LightningModule):
         self.esmc_model_name = esmc_model_name
         self.load_esm_from_checkpoint = load_esm_from_checkpoint
         self.esmc_checkpoint = esmc_checkpoint
+        self.dropout = dropout
+        self.llrd = llrd
+
+        # ── Resolve pos_weight ──
+        # Priority: explicit pos_weight > derived from pos_frac > derived from pos_neg_ratio
+        if pos_weight is not None:
+            self._pos_weight_value: Optional[float] = float(pos_weight)
+        elif pos_frac is not None and 0.0 < pos_frac < 1.0:
+            self._pos_weight_value = (1.0 - pos_frac) / pos_frac
+        elif pos_neg_ratio is not None and pos_neg_ratio > 0.0:
+            self._pos_weight_value = 1.0 / pos_neg_ratio
+        else:
+            self._pos_weight_value = None
 
         # ── Load pretrained ESM C backbone ──
         if self.load_esm_from_checkpoint:
@@ -101,10 +127,13 @@ class PmhcuniModel(pl.LightningModule):
                 param.requires_grad = False
 
         # ── Classification head ──
-        # Input: CLS token embedding of dimension d_model
+        # Input: CLS embedding (d_model) concatenated with mean embedding (d_model) → 2 * d_model
+        in_dim = 2 * self.d_model
         self.classifier = nn.Sequential(
-            nn.Linear(self.d_model, hidden_dim),
-            nn.ReLU(),
+            nn.LayerNorm(in_dim),
+            nn.Linear(in_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(p=dropout),
             nn.Linear(hidden_dim, 1),
         )
 
@@ -126,19 +155,43 @@ class PmhcuniModel(pl.LightningModule):
     # ──────────────────────────────────────────────
     def extract_features(self, sequence_tokens: torch.Tensor) -> torch.Tensor:
         """
-        Run ESM C forward and extract the CLS token embedding.
+        Run ESM C forward and extract a combined CLS + mask-mean pooled embedding.
+
+        The mask used for mean-pooling excludes:
+          - Position 0 (CLS/BOS token)
+          - EOS token positions
+          - PAD token positions
 
         Args:
             sequence_tokens: (B, L) token IDs including BOS/EOS.
 
         Returns:
-            cls_embedding: (B, d_model) embedding of the [CLS] token (position 0).
+            feats: (B, 2 * d_model) concatenation of CLS and mean embeddings.
         """
         output = self.backbone(sequence_tokens=sequence_tokens)
         # output.embeddings has shape (B, L, d_model)
-        # The CLS token is at position 0 (added by tokenizer)
-        cls_embedding = output.embeddings[:, 0, :]  # (B, d_model)
-        return cls_embedding
+        embeddings = output.embeddings  # (B, L, d_model)
+
+        # CLS embedding is always at position 0
+        cls_embedding = embeddings[:, 0, :]  # (B, d_model)
+
+        # Build mask for mean-pooling: include only regular (non-special) tokens.
+        # Identify special token ids from the tokenizer.
+        tokenizer = self.tokenizer
+        pad_id = tokenizer.pad_token_id  # padding token
+        eos_id = tokenizer.eos_token_id  # end-of-sequence token
+
+        # True → include in mean; exclude PAD and EOS
+        mask = (sequence_tokens != pad_id) & (sequence_tokens != eos_id)
+        mask[:, 0] = False  # always exclude position 0 (CLS/BOS)
+
+        # Mean over included positions; fall back to CLS if all positions masked
+        mask_f = mask.unsqueeze(-1).float()          # (B, L, 1)
+        denom = mask_f.sum(dim=1).clamp(min=1.0)    # (B, 1)
+        mean_embedding = (embeddings * mask_f).sum(dim=1) / denom  # (B, d_model)
+
+        feats = torch.cat([cls_embedding, mean_embedding], dim=-1)  # (B, 2 * d_model)
+        return feats
 
     # ──────────────────────────────────────────────
     # Forward
@@ -153,13 +206,13 @@ class PmhcuniModel(pl.LightningModule):
 
         Args:
             sequence_tokens: (B, L) tokenized peptide sequences.
-            return_feats: If True, also return the CLS features.
+            return_feats: If True, also return the concatenated CLS+mean features.
 
         Returns:
             logits: (B, 1)
-            feats (optional): (B, d_model)
+            feats (optional): (B, 2 * d_model)
         """
-        feats = self.extract_features(sequence_tokens)  # (B, d_model)
+        feats = self.extract_features(sequence_tokens)  # (B, 2 * d_model)
         logits = self.classifier(feats)  # (B, 1)
 
         if return_feats:
@@ -169,10 +222,23 @@ class PmhcuniModel(pl.LightningModule):
     # ──────────────────────────────────────────────
     # Loss
     # ──────────────────────────────────────────────
-    @staticmethod
-    def compute_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    def compute_loss(self, logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        """
+        Weighted binary cross-entropy loss.
+
+        Uses ``self._pos_weight_value`` when set, placing that scalar as the
+        ``pos_weight`` tensor (on the same device/dtype as *logits*).
+        Falls back to unweighted BCE when no pos_weight is configured.
+        """
+        pos_weight_tensor: Optional[torch.Tensor] = None
+        if self._pos_weight_value is not None:
+            pos_weight_tensor = torch.tensor(
+                [self._pos_weight_value],
+                device=logits.device,
+                dtype=logits.dtype,
+            )
         return F.binary_cross_entropy_with_logits(
-            logits.view(-1), labels.view(-1)
+            logits.view(-1), labels.view(-1), pos_weight=pos_weight_tensor
         )
 
     # ──────────────────────────────────────────────
@@ -202,23 +268,68 @@ class PmhcuniModel(pl.LightningModule):
         self.el_avgp.reset()
 
     # ──────────────────────────────────────────────
-    # Optimizer with differential learning rates
+    # Optimizer with LLRD (layer-wise LR decay)
     # ──────────────────────────────────────────────
     def configure_optimizers(self):
-        backbone_params = [
-            p for k, p in self.named_parameters()
-            if p.requires_grad and "backbone" in k
-        ]
+        """
+        Build AdamW optimizer with layer-wise learning-rate decay (LLRD).
+
+        Parameter groups (highest → lowest lr):
+          1. Classification head  → ``lr``
+          2. Backbone transformer layers (top → bottom) → ``lr_backbone * llrd^k``
+             where k=0 for the topmost layer, increasing downward.
+          3. Backbone embedding layer → ``lr_backbone * llrd^n_layers``
+
+        If the transformer block list cannot be found, falls back to two groups:
+        backbone (``lr_backbone``) and head (``lr``).
+        """
+        param_groups: list[dict] = []
+
+        # ── Head parameters ──
         head_params = [
             p for k, p in self.named_parameters()
             if p.requires_grad and "backbone" not in k
         ]
-
-        param_groups = []
-        if backbone_params:
-            param_groups.append({"params": backbone_params, "lr": self.lr_backbone})
         if head_params:
             param_groups.append({"params": head_params, "lr": self.lr})
+
+        # ── Backbone LLRD ──
+        # Try to locate the list of transformer blocks for per-layer decay.
+        transformer_blocks = None
+        if (
+            hasattr(self.backbone, "transformer")
+            and hasattr(self.backbone.transformer, "blocks")
+        ):
+            transformer_blocks = list(self.backbone.transformer.blocks)
+
+        if transformer_blocks is not None:
+            assigned_ids: set[int] = set()
+
+            # Iterate layers from top (last) to bottom (first); k=0 → lr_backbone
+            for k, layer in enumerate(reversed(transformer_blocks)):
+                layer_lr = self.lr_backbone * (self.llrd ** k)
+                layer_params = [p for p in layer.parameters() if p.requires_grad]
+                if layer_params:
+                    param_groups.append({"params": layer_params, "lr": layer_lr})
+                for p in layer.parameters():
+                    assigned_ids.add(id(p))
+
+            # Remaining backbone params (embed layer, final norm, etc.) get smallest lr
+            embed_lr = self.lr_backbone * (self.llrd ** len(transformer_blocks))
+            remaining = [
+                p for p in self.backbone.parameters()
+                if p.requires_grad and id(p) not in assigned_ids
+            ]
+            if remaining:
+                param_groups.append({"params": remaining, "lr": embed_lr})
+        else:
+            # Fallback: single backbone group (no LLRD)
+            backbone_params = [
+                p for k, p in self.named_parameters()
+                if p.requires_grad and "backbone" in k
+            ]
+            if backbone_params:
+                param_groups.append({"params": backbone_params, "lr": self.lr_backbone})
 
         optimizer = torch.optim.AdamW(
             param_groups,
