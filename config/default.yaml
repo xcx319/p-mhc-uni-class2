@@ -7,6 +7,11 @@ data:
   num_workers: 2
   min_epitope_len: 8
   max_epitope_len: 15
+  # Stage-2 combined SA + MA training (uncomment to enable):
+  # sa_path: /path/to/sa_train.csv
+  # ma_path: /path/to/ma_train.csv
+  # sa_repeat: 3        # repeat each SA sample N times to balance SA:MA ratio
+  # k_max: 6            # max candidate alleles per bag (MA truncation/padding bound)
 
 model:
   esmc_model_name: "esmc_300m"    # 可选: esmc_300m, esmc_600m
