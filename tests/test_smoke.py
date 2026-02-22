@@ -105,7 +105,7 @@ def test_model_forward_with_features():
     print(f"   Logits shape: {logits.shape}")
     print(f"   Features shape: {feats.shape}")
     assert logits.shape == (3, 1)
-    assert feats.shape == (3, 960)  # d_model for esmc_300m
+    assert feats.shape == (3, 2 * 960)  # CLS + mean embedding for esmc_300m (2 * d_model)
     print("✅ 批量前向传播 + 特征返回成功")
 
 
