@@ -98,6 +98,11 @@ class PmhcuniDataset(pl.LightningDataModule):
             if min_epitope_len <= len(s["sequence"]) <= max_epitope_len
         ]
 
+        # Detect EL label column: 'lable' (user convention) takes priority, then 'label'
+        self._label_col: str = "lable" if raw and "lable" in raw[0] else "label"
+        # Detect optional BA affinity column (values are 1-log50k, range [0, 1])
+        self._has_affinity: bool = bool(raw and "affinity" in raw[0])
+
         self._train, self._val = train_test_split(
             raw, test_size=0.05, random_state=42
         )
@@ -119,8 +124,12 @@ class PmhcuniDataset(pl.LightningDataModule):
         mhc_name = sample["mhc"]
         #print(self.allele_sequences)
         mhc_seq = self.allele_sequences[mhc_name][:MIN_LEN]
-        
-        label = float(sample["label"])
+
+        # EL label: use detected column ('lable' or 'label'), with explicit None fallback
+        raw_label = sample.get(self._label_col)
+        if raw_label is None:
+            raw_label = sample.get("label")
+        label = float(raw_label) if raw_label is not None else 0.0
 
         # Tokenize peptide
         # Pad all peptides to same max length for batching
@@ -143,11 +152,24 @@ class PmhcuniDataset(pl.LightningDataModule):
         # Allele group index for metrics
         group_idx = self.group_map_inv.get(mhc_name, -1)
 
-        return {
+        result: dict = {
             "sequence_tokens": full_seq,
             "label": torch.tensor(label, dtype=torch.float),
             "groups": torch.tensor(group_idx, dtype=torch.long),
         }
+
+        # Optional BA affinity (1-log50k values in [0, 1]; 0-placeholder when absent)
+        if self._has_affinity:
+            raw_aff = sample.get("affinity", "")
+            if raw_aff and str(raw_aff).strip().lower() not in ("nan",):
+                aff_val = float(raw_aff)
+                result["affinity"] = torch.tensor(aff_val, dtype=torch.float)
+                result["affinity_mask"] = torch.tensor(True)
+            else:
+                result["affinity"] = torch.tensor(0.0, dtype=torch.float)
+                result["affinity_mask"] = torch.tensor(False)
+
+        return result
 
     # ──────────────────────────────────────────────
     # DataModule interface
@@ -265,7 +287,7 @@ class BagDataset(torch.utils.data.Dataset):
                 continue
             # Truncate to k_max
             alleles = alleles[:k_max]
-            label = float(row.get("label", 1.0))
+            label = float(row.get("lable") if "lable" in row else row.get("label", 1.0))
             self.samples.append({"sequence": pep, "alleles": alleles, "label": label})
 
     def __len__(self) -> int:
@@ -527,7 +549,8 @@ class _SaValDataset(torch.utils.data.Dataset):
         pep_seq = row["sequence"]
         mhc_name = row["mhc"].strip()
         mhc_seq = self.allele_sequences[mhc_name]
-        label = float(row["label"])
+        # Support 'lable' spelling (user convention) with 'label' fallback
+        label = float(row.get("lable") if "lable" in row else row["label"])
 
         tokens = _encode_pair(
             pep_seq, mhc_seq,

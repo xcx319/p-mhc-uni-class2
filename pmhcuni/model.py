@@ -486,12 +486,22 @@ class PmhcuniModel(pl.LightningModule):
         total_loss = torch.tensor(0.0, device=self.device, dtype=feats.dtype)
 
         has_el = "label" in batch
-        has_ba = self.use_ba_head and "ba_label" in batch
+
+        # BA: need affinity key, BA head enabled, and at least one valid label
+        # (indicated by affinity_mask; if mask absent, all samples are assumed valid)
+        has_ba = False
+        affinity_mask: Optional[torch.Tensor] = None
+        if self.use_ba_head and "affinity" in batch:
+            affinity_mask = batch.get(
+                "affinity_mask",
+                torch.ones(batch["affinity"].shape[0], dtype=torch.bool, device=self.device),
+            )
+            has_ba = bool(affinity_mask.any().item())
 
         if not has_el and not has_ba:
             raise ValueError(
                 "training_step received a batch with neither 'label' (EL) nor "
-                "'ba_label' (BA). Check your data pipeline."
+                "'affinity' (BA). Check your data pipeline."
             )
 
         # EL loss (present when batch contains binary EL labels)
@@ -501,10 +511,11 @@ class PmhcuniModel(pl.LightningModule):
             total_loss = total_loss + self.loss_weight_el * el_loss
             self.log("train/el_loss", el_loss)
 
-        # BA loss (present when batch contains BA regression labels)
+        # BA loss: only over samples with a valid affinity label (affinity_mask == True)
         if has_ba:
-            ba_logits = self.ba_head(feats)
-            ba_label = self._transform_ba_label(batch["ba_label"])
+            ba_feats = feats[affinity_mask]
+            ba_logits = self.ba_head(ba_feats)
+            ba_label = self._transform_ba_label(batch["affinity"][affinity_mask])
             ba_loss = self.compute_ba_loss(ba_logits, ba_label)
             total_loss = total_loss + self.loss_weight_ba * ba_loss
             self.log("train/ba_loss", ba_loss)
@@ -523,12 +534,17 @@ class PmhcuniModel(pl.LightningModule):
             preds = torch.sigmoid(el_logits[:, 0])
             self.el_avgp(preds, batch["label"].long(), batch["groups"])
 
-        # BA metrics (optional — only when BA head is enabled and batch has ba_label)
-        if self.use_ba_head and "ba_label" in batch:
-            ba_logits = self.ba_head(feats)
-            ba_label = self._transform_ba_label(batch["ba_label"])
-            ba_loss = self.compute_ba_loss(ba_logits, ba_label)
-            self.log("val/ba_loss", ba_loss)
+        # BA metrics (optional — only when BA head is enabled and batch has affinity labels)
+        if self.use_ba_head and "affinity" in batch:
+            ba_affinity_mask = batch.get(
+                "affinity_mask",
+                torch.ones(batch["affinity"].shape[0], dtype=torch.bool, device=self.device),
+            )
+            if ba_affinity_mask.any():
+                ba_logits = self.ba_head(feats[ba_affinity_mask])
+                ba_label = self._transform_ba_label(batch["affinity"][ba_affinity_mask])
+                ba_loss = self.compute_ba_loss(ba_logits, ba_label)
+                self.log("val/ba_loss", ba_loss)
 
     def on_validation_epoch_end(self) -> None:
         try:
