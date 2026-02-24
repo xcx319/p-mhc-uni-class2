@@ -161,12 +161,16 @@ SA 数据通常极不平衡（label=0 约占 98%）。在 `config/default.yaml` 
 data:
   balance_sampling: true   # 启用平衡采样
   pos_frac_target: 0.2     # 目标正样本比例（neg:pos ≈ 4:1）
-  # steps_per_epoch: 5000  # 可选：每 epoch 的步数
+  # steps_per_epoch: 5000  # 可选：每 epoch 的 batch 数（不设置则为 ceil(N/batch_size)）
 
 model:
   pos_frac: 0.2            # 与 pos_frac_target 保持一致，使 pos_weight=4.0
 ```
 
+> **正样本不放回策略**：启用后，正样本在每个 epoch 内按随机排列顺序消费（不放回），正样本用尽后重新洗牌（reshuffle）再开始下一轮。这样可显著降低正样本重复率、提高正样本覆盖率；负样本仍保持有放回抽样以稳定满足 1:4 比例。
+>
+> **`steps_per_epoch`**：控制每 epoch 产生的 batch 数，从而控制训练速度。未设置时默认为 `ceil(训练集大小 / batch_size)`。启动时日志会打印每 epoch 的 batch 数和样本数，以及前 10 个 batch 的实际正样本比例和重复率。
+>
 > **注意**：`balance_sampling` 默认为 `false`，不设置时行为与当前一致（随机打乱）。
 > Stage-2 的类别不平衡通过 `sa_repeat` 参数缓解（SA:MA 比例调整）。
 
@@ -344,7 +348,7 @@ trainer:
 ### `pmhcuni/data.py`
 
 - **`PmhcuniDataset`**：PyTorch Lightning DataModule，负责加载 CSV 数据、ESM C 分词、将 MHC 伪序列与肽段拼接为模型输入、划分训练集和验证集（95% / 5%）。支持通过 `balance_sampling` 参数启用 `BalancedBatchSampler`（两池采样策略）以缓解 Stage-1 SA 数据的类别不平衡问题，避免超大训练集（> 2^24 样本）时 `WeightedRandomSampler` 触发的 `torch.multinomial` 上限崩溃。
-- **`BalancedBatchSampler`**：自定义 `BatchSampler`，预建正例/负例索引池，每批次以有放回抽样方式按目标正负比（默认 1:4）组合样本。支持分布式训练（DDP `rank`/`num_ranks`）和 `set_epoch` 以保证跨 epoch 随机性。
+- **`BalancedBatchSampler`**：自定义 `BatchSampler`，预建正例/负例索引池，每批次按目标正负比（默认 1:4）组合样本。正样本采用 **epoch 内不放回** 策略：在一个 epoch 内按随机排列（shuffle）顺序消费正样本，正样本用尽后再重新洗牌开始下一轮，从而减少重复并提高正样本覆盖率；负样本保持有放回抽样以稳定供应。支持通过 `steps_per_epoch`（`num_batches`）控制每 epoch 步数，支持分布式训练（DDP `rank`/`num_ranks`）和 `set_epoch` 以保证跨 epoch 随机性各 rank 不同。
 
 ### `pmhcuni/metrics.py`
 

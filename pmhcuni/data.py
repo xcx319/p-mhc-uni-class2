@@ -47,10 +47,14 @@ class BalancedBatchSampler(torch.utils.data.Sampler):
     Two-pool balanced batch sampler for imbalanced binary classification.
 
     Pre-builds positive and negative index pools from the label list, then for
-    each batch draws ``n_pos`` positives and ``n_neg`` negatives **with
-    replacement**.  This achieves approximately ``pos_frac_target`` positives
-    per batch and avoids the ``torch.multinomial`` 2^24-category limit that
-    causes ``WeightedRandomSampler`` to crash on large datasets.
+    each batch draws ``n_pos`` positives and ``n_neg`` negatives.  Positives
+    are drawn **without replacement** within an epoch (a random permutation is
+    consumed in order; when exhausted it is reshuffled and the next pass
+    begins, so each positive appears at most once before any is repeated).
+    Negatives are drawn **with replacement** to ensure a stable supply.  This
+    achieves approximately ``pos_frac_target`` positives per batch and avoids
+    the ``torch.multinomial`` 2^24-category limit that causes
+    ``WeightedRandomSampler`` to crash on large datasets.
 
     Supports distributed training (DDP): pass ``rank`` and ``num_ranks`` so
     each process uses a different random stream.  Also supports
@@ -116,9 +120,26 @@ class BalancedBatchSampler(torch.utils.data.Sampler):
         rng = random.Random(self.seed + self._epoch * self.num_ranks + self.rank)
         # Auto-advance epoch so successive calls without set_epoch still differ
         self._epoch += 1
+
+        # Positive pool: without replacement within epoch; reshuffle when exhausted
+        pos_pool = list(self._pos_indices)
+        rng.shuffle(pos_pool)
+        pos_cursor = 0
+
         for _ in range(self.num_batches):
-            pos_batch = rng.choices(self._pos_indices, k=self.n_pos)
+            # Draw n_pos positives without replacement; reshuffle pool when depleted
+            pos_batch: list = []
+            while len(pos_batch) < self.n_pos:
+                if pos_cursor >= len(pos_pool):
+                    rng.shuffle(pos_pool)
+                    pos_cursor = 0
+                take = min(self.n_pos - len(pos_batch), len(pos_pool) - pos_cursor)
+                pos_batch.extend(pos_pool[pos_cursor:pos_cursor + take])
+                pos_cursor += take
+
+            # Draw n_neg negatives with replacement (large pool, stable supply)
             neg_batch = rng.choices(self._neg_indices, k=self.n_neg)
+
             batch = pos_batch + neg_batch
             rng.shuffle(batch)
             yield batch
@@ -324,18 +345,31 @@ class PmhcuniDataset(pl.LightningDataModule):
                 num_ranks=num_ranks,
             )
 
-            # Debug: verify first few batches reflect target ratio
-            n_verify = min(5, len(batch_sampler))
-            total_pos = total_count = 0
+            # Startup log: epoch size summary
+            print(
+                f"BalancedBatchSampler: {batch_sampler.num_batches} batches/epoch "
+                f"({batch_sampler.num_batches * self.batch_size} samples/epoch), "
+                f"n_pos={batch_sampler.n_pos}, n_neg={batch_sampler.n_neg} per batch "
+                f"(target pos_frac={self.pos_frac_target:.2f})"
+            )
+
+            # Debug: verify first few batches reflect target ratio and measure pos duplicate rate
+            n_verify = min(10, len(batch_sampler))
+            total_pos = total_count = total_pos_drawn = 0
+            seen_pos = set()
             for idx_batch in itertools.islice(iter(batch_sampler), n_verify):
-                total_pos += sum(1 for i in idx_batch if self._train_labels[i] > 0.5)
+                pos_in_batch = [i for i in idx_batch if self._train_labels[i] > 0.5]
+                seen_pos.update(pos_in_batch)
+                total_pos_drawn += len(pos_in_batch)
+                total_pos += len(pos_in_batch)
                 total_count += len(idx_batch)
             actual_frac = total_pos / max(total_count, 1)
+            repeat_rate = 1.0 - len(seen_pos) / max(total_pos_drawn, 1)
             print(
-                f"BalancedBatchSampler: n_pos={batch_sampler.n_pos}, "
-                f"n_neg={batch_sampler.n_neg} per batch — "
-                f"first {n_verify} batches actual pos_frac={actual_frac:.3f} "
-                f"(target={self.pos_frac_target:.2f})"
+                f"BalancedBatchSampler verify (first {n_verify} batches): "
+                f"actual pos_frac={actual_frac:.3f} (target={self.pos_frac_target:.2f}), "
+                f"pos_repeat_rate={repeat_rate:.3f} "
+                f"({len(seen_pos)}/{max(total_pos_drawn, 1)} unique pos drawn)"
             )
 
             return torch.utils.data.DataLoader(
