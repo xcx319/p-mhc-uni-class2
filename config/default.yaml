@@ -7,6 +7,14 @@ data:
   num_workers: 2
   min_epitope_len: 8
   max_epitope_len: 15
+  # ── Stage-1 class-imbalance mitigation (SA-only training) ──
+  # SA data is highly imbalanced (~98% negatives, label=0 >> label=1).
+  # Set balance_sampling: true to enable WeightedRandomSampler so each
+  # training batch contains approximately pos_frac_target positives.
+  # Keep balance_sampling: false (default) for unchanged behaviour.
+  balance_sampling: false   # true → WeightedRandomSampler; false → shuffle
+  pos_frac_target: 0.2      # target positive fraction; 0.2 ≈ neg:pos = 4:1
+  # steps_per_epoch: null   # if set, num_samples = steps_per_epoch * batch_size
   # Stage-2 combined SA + MA training (uncomment to enable):
   # sa_path: /path/to/sa_train.csv
   # ma_path: /path/to/ma_train.csv
@@ -20,6 +28,10 @@ model:
   lr_backbone: 1.0e-5
   weight_decay: 0
   freeze_backbone: false
+  # ── pos_weight for BCE loss ──
+  # When balance_sampling=true with pos_frac_target=0.2, set pos_frac to the
+  # same value so pos_weight = (1-0.2)/0.2 = 4.0 matches the resampled ratio.
+  # pos_frac: 0.2
   #load_esm_from_checkpoint: True 通过注释来实现os.environ["HF_HUB_OFFLINE"] = "1"
   #esmc_checkpoint: "/home/xucx/.cache/huggingface/hub/models--EvolutionaryScale"
 

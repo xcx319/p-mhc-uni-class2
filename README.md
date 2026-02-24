@@ -153,6 +153,23 @@ CSV 格式，包含两列：
 python train.py config/default.yaml --output ./output
 ```
 
+**Stage-1 启用平衡采样（推荐用于高度不平衡的 SA 数据）**：
+
+SA 数据通常极不平衡（label=0 约占 98%）。在 `config/default.yaml` 中设置以下参数以启用 WeightedRandomSampler，使训练批次中正负样本比约为 1:4：
+
+```yaml
+data:
+  balance_sampling: true   # 启用平衡采样
+  pos_frac_target: 0.2     # 目标正样本比例（neg:pos ≈ 4:1）
+  # steps_per_epoch: 5000  # 可选：每 epoch 的步数
+
+model:
+  pos_frac: 0.2            # 与 pos_frac_target 保持一致，使 pos_weight=4.0
+```
+
+> **注意**：`balance_sampling` 默认为 `false`，不设置时行为与当前一致（随机打乱）。
+> Stage-2 的类别不平衡通过 `sa_repeat` 参数缓解（SA:MA 比例调整）。
+
 **Stage-2（SA + MA 联合训练，从 checkpoint 恢复）**：
 
 ```bash
@@ -275,6 +292,9 @@ trainer:
 | | `allele_sequences` | 等位基因伪序列文件路径 |
 | | `batch_size` | 批量大小 |
 | | `min_epitope_len` / `max_epitope_len` | 肽段长度过滤范围 |
+| | `balance_sampling` | 是否启用 WeightedRandomSampler 平衡采样（默认 `false`）|
+| | `pos_frac_target` | 目标正样本比例（默认 `0.2`，即负:正 ≈ 4:1）|
+| | `steps_per_epoch` | 每 epoch 采样步数；若不设置则等于训练集大小 |
 | **数据 (Stage-2)** | `sa_path` | SA CSV 路径（`path` 的替代，启用 Stage-2） |
 | | `ma_path` | MA CSV 路径（逗号分隔等位基因列表） |
 | | `sa_repeat` | SA 样本重复倍数（SA 上采样，默认 1） |
@@ -283,6 +303,7 @@ trainer:
 | | `hidden_dim` | 分类头隐藏层维度 |
 | | `lr` / `lr_backbone` | 分类头 / 骨干网络学习率 |
 | | `freeze_backbone` | 是否冻结骨干网络 |
+| | `pos_frac` | 训练集正样本比例（用于计算 `pos_weight`）；启用平衡采样时建议设为与 `pos_frac_target` 相同的值，如 `0.2` |
 | **训练器** | `max_epochs` | 最大训练轮数 |
 | | `precision` | 训练精度（如 `bf16-mixed`） |
 | | `gradient_clip_val` | 梯度裁剪阈值 |
@@ -322,7 +343,7 @@ trainer:
 
 ### `pmhcuni/data.py`
 
-- **`PmhcuniDataset`**：PyTorch Lightning DataModule，负责加载 CSV 数据、ESM C 分词、将 MHC 伪序列与肽段拼接为模型输入、划分训练集和验证集（95% / 5%）。
+- **`PmhcuniDataset`**：PyTorch Lightning DataModule，负责加载 CSV 数据、ESM C 分词、将 MHC 伪序列与肽段拼接为模型输入、划分训练集和验证集（95% / 5%）。支持通过 `balance_sampling` 参数启用 `WeightedRandomSampler` 以缓解 Stage-1 SA 数据的类别不平衡问题。
 
 ### `pmhcuni/metrics.py`
 

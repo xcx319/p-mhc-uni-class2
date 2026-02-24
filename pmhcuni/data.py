@@ -7,7 +7,7 @@ Uses the ESM C tokenizer (EsmSequenceTokenizer) from evolutionaryscale/esm.
 from __future__ import annotations
 
 import csv
-from typing import Any, Callable, List
+from typing import Any, Callable, List, Optional
 from collections import OrderedDict
 
 import torch
@@ -53,6 +53,19 @@ class PmhcuniDataset(pl.LightningDataModule):
         pin_memory: Whether to pin CUDA memory.
         min_epitope_len: Minimum peptide length.
         max_epitope_len: Maximum peptide length.
+        balance_sampling: If True, use WeightedRandomSampler to balance
+            positive/negative samples in the training DataLoader.
+            Stage-1 SA data is highly imbalanced (~98% negatives); this
+            option resamples to approximately ``pos_frac_target`` positives
+            per batch.  Has no effect on validation.
+        pos_frac_target: Target fraction of positives when
+            ``balance_sampling=True`` (default 0.2 ≈ 1 positive per 4
+            negatives, i.e., neg:pos = 4:1).  Set ``model.pos_frac`` to
+            the same value so ``pos_weight`` matches the resampled ratio.
+        steps_per_epoch: Number of batches per epoch when
+            ``balance_sampling=True``.  Determines ``num_samples`` for the
+            WeightedRandomSampler.  If None, defaults to
+            ``len(train_split)``.
     """
 
     def __init__(
@@ -64,6 +77,9 @@ class PmhcuniDataset(pl.LightningDataModule):
         pin_memory: bool = True,
         min_epitope_len: int = 8,
         max_epitope_len: int = 15,
+        balance_sampling: bool = False,
+        pos_frac_target: float = 0.2,
+        steps_per_epoch: Optional[int] = None,
     ):
         super().__init__()
         self.batch_size = batch_size
@@ -71,6 +87,9 @@ class PmhcuniDataset(pl.LightningDataModule):
         self.pin_memory = pin_memory
         self.min_epitope_len = min_epitope_len
         self.max_epitope_len = max_epitope_len
+        self.balance_sampling = balance_sampling
+        self.pos_frac_target = pos_frac_target
+        self.steps_per_epoch = steps_per_epoch
 
         # ── Tokenizer from ESM C ──
         self.tokenizer = EsmSequenceTokenizer()
@@ -108,8 +127,23 @@ class PmhcuniDataset(pl.LightningDataModule):
         )
         self._test: list = []
 
+        # Cache training labels for WeightedRandomSampler (built in setup())
+        self._train_labels: list[float] = [
+            float(s.get(self._label_col) or s.get("label") or 0.0)
+            for s in self._train
+        ]
+        n_pos = sum(1 for lbl in self._train_labels if lbl > 0.5)
+        n_neg = len(self._train_labels) - n_pos
+        pos_frac_real = n_pos / max(len(self._train_labels), 1)
         print(f"Train length: {len(self._train)}")
         print(f"Val length:   {len(self._val)}")
+        print(f"Train label distribution: pos={n_pos}, neg={n_neg}, "
+              f"pos_frac={pos_frac_real:.4f}")
+        if balance_sampling:
+            neg_to_pos_ratio = (1.0 - pos_frac_target) / pos_frac_target
+            print(f"Balance sampling enabled: target pos_frac={pos_frac_target:.2f} "
+                  f"(neg:pos ≈ {neg_to_pos_ratio:.1f}:1) — "
+                  f"set model.pos_frac={pos_frac_target} to match pos_weight")
 
     # ──────────────────────────────────────────────
     # Processing
@@ -182,6 +216,35 @@ class PmhcuniDataset(pl.LightningDataModule):
         self._val_view = DataView(self._val, self.process, "val")
 
     def train_dataloader(self):
+        if self.balance_sampling:
+            labels = torch.tensor(self._train_labels)
+            n_pos = labels.sum().item()
+            n_neg = len(labels) - n_pos
+            # Assign per-sample weight so the expected positive fraction ≈ pos_frac_target
+            weight_pos = self.pos_frac_target / max(n_pos, 1)
+            weight_neg = (1.0 - self.pos_frac_target) / max(n_neg, 1)
+            sample_weights = torch.where(
+                labels > 0.5,
+                torch.full_like(labels, weight_pos),
+                torch.full_like(labels, weight_neg),
+            )
+            num_samples = (
+                self.steps_per_epoch * self.batch_size
+                if self.steps_per_epoch is not None
+                else len(self._train_view)
+            )
+            sampler = torch.utils.data.WeightedRandomSampler(
+                weights=sample_weights,
+                num_samples=num_samples,
+                replacement=True,
+            )
+            return torch.utils.data.DataLoader(
+                self._train_view,
+                batch_size=self.batch_size,
+                sampler=sampler,
+                num_workers=self.num_workers,
+                pin_memory=self.pin_memory,
+            )
         return torch.utils.data.DataLoader(
             self._train_view,
             batch_size=self.batch_size,
