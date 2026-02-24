@@ -155,7 +155,7 @@ python train.py config/default.yaml --output ./output
 
 **Stage-1 启用平衡采样（推荐用于高度不平衡的 SA 数据）**：
 
-SA 数据通常极不平衡（label=0 约占 98%）。在 `config/default.yaml` 中设置以下参数以启用 WeightedRandomSampler，使训练批次中正负样本比约为 1:4：
+SA 数据通常极不平衡（label=0 约占 98%）。在 `config/default.yaml` 中设置以下参数以启用 `BalancedBatchSampler`（两池采样策略），使训练批次中正负样本比约为 1:4：
 
 ```yaml
 data:
@@ -292,7 +292,7 @@ trainer:
 | | `allele_sequences` | 等位基因伪序列文件路径 |
 | | `batch_size` | 批量大小 |
 | | `min_epitope_len` / `max_epitope_len` | 肽段长度过滤范围 |
-| | `balance_sampling` | 是否启用 WeightedRandomSampler 平衡采样（默认 `false`）|
+| | `balance_sampling` | 是否启用 `BalancedBatchSampler` 两池平衡采样（默认 `false`）|
 | | `pos_frac_target` | 目标正样本比例（默认 `0.2`，即负:正 ≈ 4:1）|
 | | `steps_per_epoch` | 每 epoch 采样步数；若不设置则等于训练集大小 |
 | **数据 (Stage-2)** | `sa_path` | SA CSV 路径（`path` 的替代，启用 Stage-2） |
@@ -343,7 +343,8 @@ trainer:
 
 ### `pmhcuni/data.py`
 
-- **`PmhcuniDataset`**：PyTorch Lightning DataModule，负责加载 CSV 数据、ESM C 分词、将 MHC 伪序列与肽段拼接为模型输入、划分训练集和验证集（95% / 5%）。支持通过 `balance_sampling` 参数启用 `WeightedRandomSampler` 以缓解 Stage-1 SA 数据的类别不平衡问题。
+- **`PmhcuniDataset`**：PyTorch Lightning DataModule，负责加载 CSV 数据、ESM C 分词、将 MHC 伪序列与肽段拼接为模型输入、划分训练集和验证集（95% / 5%）。支持通过 `balance_sampling` 参数启用 `BalancedBatchSampler`（两池采样策略）以缓解 Stage-1 SA 数据的类别不平衡问题，避免超大训练集（> 2^24 样本）时 `WeightedRandomSampler` 触发的 `torch.multinomial` 上限崩溃。
+- **`BalancedBatchSampler`**：自定义 `BatchSampler`，预建正例/负例索引池，每批次以有放回抽样方式按目标正负比（默认 1:4）组合样本。支持分布式训练（DDP `rank`/`num_ranks`）和 `set_epoch` 以保证跨 epoch 随机性。
 
 ### `pmhcuni/metrics.py`
 

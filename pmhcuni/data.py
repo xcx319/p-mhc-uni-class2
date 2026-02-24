@@ -7,6 +7,9 @@ Uses the ESM C tokenizer (EsmSequenceTokenizer) from evolutionaryscale/esm.
 from __future__ import annotations
 
 import csv
+import math
+import random
+import itertools
 from typing import Any, Callable, List, Optional
 from collections import OrderedDict
 
@@ -39,6 +42,88 @@ class DataView:
         return len(self.data)
 
 
+class BalancedBatchSampler(torch.utils.data.Sampler):
+    """
+    Two-pool balanced batch sampler for imbalanced binary classification.
+
+    Pre-builds positive and negative index pools from the label list, then for
+    each batch draws ``n_pos`` positives and ``n_neg`` negatives **with
+    replacement**.  This achieves approximately ``pos_frac_target`` positives
+    per batch and avoids the ``torch.multinomial`` 2^24-category limit that
+    causes ``WeightedRandomSampler`` to crash on large datasets.
+
+    Supports distributed training (DDP): pass ``rank`` and ``num_ranks`` so
+    each process uses a different random stream.  Also supports
+    ``set_epoch(epoch)`` for reproducible shuffling across epochs (compatible
+    with PyTorch Lightning's automatic call).
+
+    Args:
+        labels: Binary label list/sequence (1 = positive, 0 = negative).
+        batch_size: Total samples per batch.
+        pos_frac_target: Target fraction of positives per batch (default 0.2).
+        num_batches: Number of batches (steps) per epoch.  If ``None``,
+            defaults to ``ceil(len(labels) / batch_size)``.
+        seed: Base random seed.  The effective seed per epoch is
+            ``seed + epoch * num_ranks + rank``.
+        rank: Process rank for distributed training (default 0).
+        num_ranks: Total number of processes (default 1).
+    """
+
+    def __init__(
+        self,
+        labels: list,
+        batch_size: int,
+        pos_frac_target: float = 0.2,
+        num_batches: Optional[int] = None,
+        seed: int = 0,
+        rank: int = 0,
+        num_ranks: int = 1,
+    ):
+        self.batch_size = batch_size
+        self.pos_frac_target = pos_frac_target
+        self.seed = seed
+        self.rank = rank
+        self.num_ranks = num_ranks
+        self._epoch = 0
+
+        # Build positive and negative index pools
+        self._pos_indices = [i for i, lbl in enumerate(labels) if lbl > 0.5]
+        self._neg_indices = [i for i, lbl in enumerate(labels) if lbl <= 0.5]
+
+        if not self._pos_indices:
+            raise ValueError("BalancedBatchSampler: no positive samples found.")
+        if not self._neg_indices:
+            raise ValueError("BalancedBatchSampler: no negative samples found.")
+
+        self.n_pos = max(1, round(batch_size * pos_frac_target))
+        self.n_neg = batch_size - self.n_pos
+
+        if num_batches is None:
+            num_batches = math.ceil(len(labels) / batch_size)
+        self.num_batches = num_batches
+
+    # ------------------------------------------------------------------
+    # Lightning / DistributedSampler compatibility
+    # ------------------------------------------------------------------
+    def set_epoch(self, epoch: int) -> None:
+        """Set the epoch for reproducible per-epoch randomisation."""
+        self._epoch = epoch
+
+    def __len__(self) -> int:
+        return self.num_batches
+
+    def __iter__(self):
+        rng = random.Random(self.seed + self._epoch * self.num_ranks + self.rank)
+        # Auto-advance epoch so successive calls without set_epoch still differ
+        self._epoch += 1
+        for _ in range(self.num_batches):
+            pos_batch = rng.choices(self._pos_indices, k=self.n_pos)
+            neg_batch = rng.choices(self._neg_indices, k=self.n_neg)
+            batch = pos_batch + neg_batch
+            rng.shuffle(batch)
+            yield batch
+
+
 class PmhcuniDataset(pl.LightningDataModule):
     """
     PyTorch Lightning DataModule for peptide eluted-ligand data.
@@ -53,19 +138,21 @@ class PmhcuniDataset(pl.LightningDataModule):
         pin_memory: Whether to pin CUDA memory.
         min_epitope_len: Minimum peptide length.
         max_epitope_len: Maximum peptide length.
-        balance_sampling: If True, use WeightedRandomSampler to balance
-            positive/negative samples in the training DataLoader.
+        balance_sampling: If True, use :class:`BalancedBatchSampler` to
+            balance positive/negative samples in the training DataLoader.
             Stage-1 SA data is highly imbalanced (~98% negatives); this
             option resamples to approximately ``pos_frac_target`` positives
-            per batch.  Has no effect on validation.
+            per batch using a two-pool strategy (draws from separate positive
+            and negative index pools with replacement).  Has no effect on
+            validation.
         pos_frac_target: Target fraction of positives when
             ``balance_sampling=True`` (default 0.2 ≈ 1 positive per 4
             negatives, i.e., neg:pos = 4:1).  Set ``model.pos_frac`` to
             the same value so ``pos_weight`` matches the resampled ratio.
         steps_per_epoch: Number of batches per epoch when
-            ``balance_sampling=True``.  Determines ``num_samples`` for the
-            WeightedRandomSampler.  If None, defaults to
-            ``len(train_split)``.
+            ``balance_sampling=True``.  Passed as ``num_batches`` to
+            :class:`BalancedBatchSampler`.  If ``None``, defaults to
+            ``ceil(len(train_split) / batch_size)``.
     """
 
     def __init__(
@@ -127,7 +214,7 @@ class PmhcuniDataset(pl.LightningDataModule):
         )
         self._test: list = []
 
-        # Cache training labels for WeightedRandomSampler (built in setup())
+        # Cache training labels for BalancedBatchSampler (built in setup())
         self._train_labels: list[float] = [
             float(s.get(self._label_col) or s.get("label") or 0.0)
             for s in self._train
@@ -217,31 +304,43 @@ class PmhcuniDataset(pl.LightningDataModule):
 
     def train_dataloader(self):
         if self.balance_sampling:
-            labels = torch.tensor(self._train_labels)
-            n_pos = labels.sum().item()
-            n_neg = len(labels) - n_pos
-            # Assign per-sample weight so the expected positive fraction ≈ pos_frac_target
-            weight_pos = self.pos_frac_target / max(n_pos, 1)
-            weight_neg = (1.0 - self.pos_frac_target) / max(n_neg, 1)
-            sample_weights = torch.where(
-                labels > 0.5,
-                torch.full_like(labels, weight_pos),
-                torch.full_like(labels, weight_neg),
+            # Resolve DDP rank / world-size
+            rank = 0
+            num_ranks = 1
+            try:
+                if torch.distributed.is_available() and torch.distributed.is_initialized():
+                    rank = torch.distributed.get_rank()
+                    num_ranks = torch.distributed.get_world_size()
+            except Exception:
+                pass
+
+            batch_sampler = BalancedBatchSampler(
+                labels=self._train_labels,
+                batch_size=self.batch_size,
+                pos_frac_target=self.pos_frac_target,
+                num_batches=self.steps_per_epoch,
+                seed=42,
+                rank=rank,
+                num_ranks=num_ranks,
             )
-            num_samples = (
-                self.steps_per_epoch * self.batch_size
-                if self.steps_per_epoch is not None
-                else len(self._train_view)
+
+            # Debug: verify first few batches reflect target ratio
+            n_verify = min(5, len(batch_sampler))
+            total_pos = total_count = 0
+            for idx_batch in itertools.islice(iter(batch_sampler), n_verify):
+                total_pos += sum(1 for i in idx_batch if self._train_labels[i] > 0.5)
+                total_count += len(idx_batch)
+            actual_frac = total_pos / max(total_count, 1)
+            print(
+                f"BalancedBatchSampler: n_pos={batch_sampler.n_pos}, "
+                f"n_neg={batch_sampler.n_neg} per batch — "
+                f"first {n_verify} batches actual pos_frac={actual_frac:.3f} "
+                f"(target={self.pos_frac_target:.2f})"
             )
-            sampler = torch.utils.data.WeightedRandomSampler(
-                weights=sample_weights,
-                num_samples=num_samples,
-                replacement=True,
-            )
+
             return torch.utils.data.DataLoader(
                 self._train_view,
-                batch_size=self.batch_size,
-                sampler=sampler,
+                batch_sampler=batch_sampler,
                 num_workers=self.num_workers,
                 pin_memory=self.pin_memory,
             )

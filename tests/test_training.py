@@ -19,7 +19,7 @@ import pytest
 from collections import OrderedDict
 
 from pmhcuni.model import PmhcuniModel
-from pmhcuni.data import PmhcuniDataset, BagDataset, CombinedBagDataset, Stage2DataModule, bag_collate_fn
+from pmhcuni.data import PmhcuniDataset, BalancedBatchSampler, BagDataset, CombinedBagDataset, Stage2DataModule, bag_collate_fn
 from esm.tokenization import EsmSequenceTokenizer
 
 
@@ -268,7 +268,7 @@ def test_stage2_fast_dev_run():
 
 
 def test_balance_sampling_distribution():
-    """WeightedRandomSampler should produce batches with ~pos_frac_target positives."""
+    """BalancedBatchSampler should produce batches with ~pos_frac_target positives."""
     import tempfile
 
     pos_frac_target = 0.2  # target: ~20% positives (neg:pos ≈ 4:1)
@@ -303,9 +303,10 @@ def test_balance_sampling_distribution():
         dm.setup()
 
         train_dl = dm.train_dataloader()
-        # Check that the DataLoader uses a sampler (not shuffle)
-        assert train_dl.sampler is not None
-        assert not isinstance(train_dl.sampler, torch.utils.data.SequentialSampler)
+        # Check that the DataLoader uses BalancedBatchSampler
+        assert isinstance(train_dl.batch_sampler, BalancedBatchSampler), (
+            f"Expected BalancedBatchSampler, got {type(train_dl.batch_sampler)}"
+        )
 
         # Collect labels from the first 20 batches and check positive fraction
         total_labels = []
@@ -339,10 +340,10 @@ def test_balance_sampling_disabled_by_default():
         dm.setup()
 
         train_dl = dm.train_dataloader()
-        # shuffle=True uses RandomSampler, not WeightedRandomSampler
+        # shuffle=True uses RandomSampler, not BalancedBatchSampler
         assert not isinstance(
-            train_dl.sampler, torch.utils.data.WeightedRandomSampler
-        ), "balance_sampling=False should not use WeightedRandomSampler"
+            train_dl.batch_sampler, BalancedBatchSampler
+        ), "balance_sampling=False should not use BalancedBatchSampler"
         print("✅ Default DataLoader (no balance_sampling) uses random shuffle")
 
 
