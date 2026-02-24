@@ -61,6 +61,10 @@ def main():
 
     if sa_path and ma_path:
         # Stage-2: combined SA + MA training
+        # Remove Stage-1-only balance sampling keys
+        data_cfg.pop("balance_sampling", None)
+        data_cfg.pop("pos_frac_target", None)
+        data_cfg.pop("steps_per_epoch", None)
         dataset = Stage2DataModule(
             sa_path=sa_path,
             ma_path=ma_path,

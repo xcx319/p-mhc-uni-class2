@@ -267,6 +267,85 @@ def test_stage2_fast_dev_run():
         print("✅ Stage-2 fast_dev_run training succeeded")
 
 
+def test_balance_sampling_distribution():
+    """WeightedRandomSampler should produce batches with ~pos_frac_target positives."""
+    import tempfile
+
+    pos_frac_target = 0.2  # target: ~20% positives (neg:pos ≈ 4:1)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        data_path = os.path.join(tmpdir, "imbalanced.csv")
+
+        # Create heavily imbalanced data: ~2% positives (mimicking real SA data)
+        n_total = 1000
+        n_pos = 20
+        alleles = ["HLA-A0201", "HLA-B0702", "HLA-A0101"]
+        with open(data_path, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=["sequence", "mhc", "label"])
+            writer.writeheader()
+            for i in range(n_total):
+                label = 1 if i < n_pos else 0
+                writer.writerow({
+                    "sequence": generate_random_peptide(),
+                    "mhc": alleles[i % len(alleles)],
+                    "label": label,
+                })
+
+        dm = PmhcuniDataset(
+            path=data_path,
+            allele_sequences=ALLELE_SEQUENCES,
+            batch_size=32,
+            num_workers=0,
+            balance_sampling=True,
+            pos_frac_target=pos_frac_target,
+        )
+        dm.prepare_data()
+        dm.setup()
+
+        train_dl = dm.train_dataloader()
+        # Check that the DataLoader uses a sampler (not shuffle)
+        assert train_dl.sampler is not None
+        assert not isinstance(train_dl.sampler, torch.utils.data.SequentialSampler)
+
+        # Collect labels from the first 20 batches and check positive fraction
+        total_labels = []
+        for i, batch in enumerate(train_dl):
+            total_labels.extend(batch["label"].tolist())
+            if i >= 19:
+                break
+
+        pos_frac_actual = sum(1 for l in total_labels if l > 0.5) / max(len(total_labels), 1)
+        # Allow ±10% tolerance around the target
+        assert abs(pos_frac_actual - pos_frac_target) < 0.10, (
+            f"Expected pos_frac ≈ {pos_frac_target:.2f}, got {pos_frac_actual:.2f}"
+        )
+        print(f"✅ Balance sampling: actual pos_frac={pos_frac_actual:.3f} "
+              f"(target={pos_frac_target:.2f})")
+
+
+def test_balance_sampling_disabled_by_default():
+    """Without balance_sampling, DataLoader uses shuffle (default behaviour)."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        data_path = os.path.join(tmpdir, "mock.csv")
+        create_mock_data(data_path, n_samples=200)
+
+        dm = PmhcuniDataset(
+            path=data_path,
+            allele_sequences=ALLELE_SEQUENCES,
+            batch_size=16,
+            num_workers=0,
+        )
+        dm.prepare_data()
+        dm.setup()
+
+        train_dl = dm.train_dataloader()
+        # shuffle=True uses RandomSampler, not WeightedRandomSampler
+        assert not isinstance(
+            train_dl.sampler, torch.utils.data.WeightedRandomSampler
+        ), "balance_sampling=False should not use WeightedRandomSampler"
+        print("✅ Default DataLoader (no balance_sampling) uses random shuffle")
+
+
 def test_training_build_datamodule():
     """Verify training.py build_datamodule creates a working Stage-1 DataModule."""
     from training import build_datamodule
