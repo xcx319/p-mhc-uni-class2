@@ -2,7 +2,9 @@
 使用模拟数据测试完整训练流程。
 
 运行方式:
-    python tests/test_train_mock.py
+    python tests/test_training.py
+    # 或
+    pytest tests/test_training.py -v
 """
 import os
 os.environ["HF_HUB_OFFLINE"] = "1"
@@ -13,11 +15,28 @@ import yaml
 
 import torch
 import pytorch_lightning as pl
+import pytest
 from collections import OrderedDict
 
 from pmhcuni.model import PmhcuniModel
 from pmhcuni.data import PmhcuniDataset, BagDataset, CombinedBagDataset, Stage2DataModule, bag_collate_fn
 from esm.tokenization import EsmSequenceTokenizer
+
+
+def _esmc_model_available():
+    """Check if the ESM C 300M model is available locally."""
+    try:
+        from esm.models.esmc import ESMC
+        ESMC.from_pretrained("esmc_300m", device=torch.device("cpu"))
+        return True
+    except Exception:
+        return False
+
+
+requires_esmc = pytest.mark.skipif(
+    not _esmc_model_available(),
+    reason="ESM C 300M model not available locally (offline mode)",
+)
 
 
 # 标准氨基酸
@@ -33,11 +52,11 @@ def create_mock_data(path: str, n_samples: int = 200):
     """创建模拟的 EL 数据 CSV。"""
     alleles = ["HLA-A0201", "HLA-B0702", "HLA-A0101"]
     with open(path, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=["pep", "mhc", "label"])
+        writer = csv.DictWriter(f, fieldnames=["sequence", "mhc", "label"])
         writer.writeheader()
         for _ in range(n_samples):
             writer.writerow({
-                "pep": generate_random_peptide(),
+                "sequence": generate_random_peptide(),
                 "mhc": random.choice(alleles),
                 "label": random.randint(0, 1),
             })
@@ -193,6 +212,7 @@ def test_bag_collate_fn():
     print("✅ bag_collate_fn shapes correct")
 
 
+@requires_esmc
 def test_stage2_fast_dev_run():
     """Stage-2 combined SA+MA training with fast_dev_run succeeds."""
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -245,6 +265,61 @@ def test_stage2_fast_dev_run():
         )
         trainer.fit(model, datamodule=dm)
         print("✅ Stage-2 fast_dev_run training succeeded")
+
+
+def test_training_build_datamodule():
+    """Verify training.py build_datamodule creates a working Stage-1 DataModule."""
+    from training import build_datamodule
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        data_path = os.path.join(tmpdir, "mock.csv")
+        create_mock_data(data_path, n_samples=200)
+
+        data_cfg = {
+            "path": data_path,
+            "batch_size": 16,
+            "num_workers": 0,
+            "min_epitope_len": 8,
+            "max_epitope_len": 15,
+        }
+        dm = build_datamodule(data_cfg, ALLELE_SEQUENCES)
+
+        train_dl = dm.train_dataloader()
+        batch = next(iter(train_dl))
+        assert "sequence_tokens" in batch
+        assert "label" in batch
+        assert "groups" in batch
+        assert batch["sequence_tokens"].ndim == 2
+        assert batch["label"].ndim == 1
+        print("✅ training.py build_datamodule works correctly")
+
+
+def test_training_build_datamodule_stage2():
+    """Verify training.py build_datamodule creates a Stage-2 DataModule."""
+    from training import build_datamodule
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        sa_path = os.path.join(tmpdir, "sa.csv")
+        ma_path = os.path.join(tmpdir, "ma.csv")
+        create_mock_sa_csv(sa_path, n_samples=100)
+        create_mock_ma_csv(ma_path, n_samples=80)
+
+        data_cfg = {
+            "sa_path": sa_path,
+            "ma_path": ma_path,
+            "batch_size": 8,
+            "num_workers": 0,
+            "sa_repeat": 2,
+            "k_max": K_MAX,
+        }
+        dm = build_datamodule(data_cfg, ALLELE_SEQUENCES)
+
+        train_dl = dm.train_dataloader()
+        batch = next(iter(train_dl))
+        assert "bag_mask" in batch
+        assert batch["sequence_tokens"].ndim == 3
+        assert batch["is_sa"].ndim == 1
+        print("✅ training.py build_datamodule Stage-2 works correctly")
 
 
 def main():
