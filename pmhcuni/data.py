@@ -128,7 +128,7 @@ class BalancedBatchSampler(torch.utils.data.Sampler):
 
         for _ in range(self.num_batches):
             # Draw n_pos positives without replacement; reshuffle pool when depleted
-            pos_batch: list = []
+            pos_batch = []
             while len(pos_batch) < self.n_pos:
                 if pos_cursor >= len(pos_pool):
                     rng.shuffle(pos_pool)
@@ -353,7 +353,7 @@ class PmhcuniDataset(pl.LightningDataModule):
                 f"(target pos_frac={self.pos_frac_target:.2f})"
             )
 
-            # Debug: verify first few batches reflect target ratio and measure pos duplicate rate
+            # Debug: verify first n_verify batches for target ratio and pos duplicate rate
             n_verify = min(10, len(batch_sampler))
             total_pos = total_count = total_pos_drawn = 0
             seen_pos = set()
