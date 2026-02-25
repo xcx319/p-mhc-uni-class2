@@ -103,7 +103,7 @@ class BalancedBatchSampler(torch.utils.data.Sampler):
         self.n_neg = batch_size - self.n_pos
 
         if num_batches is None:
-            num_batches = math.ceil(len(labels) / batch_size)
+            num_batches = math.ceil(len(self._pos_indices) / self.n_pos)
         self.num_batches = num_batches
 
     # ------------------------------------------------------------------

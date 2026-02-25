@@ -184,6 +184,9 @@ def main():
     model = build_model(
         config.get("model", {}), allele_sequences, args.resume
     )
+    if not args.debug:
+        model.backbone = torch.compile(model.backbone)
+
     trainer = build_trainer(
         config.get("trainer", {}), args.output, args.debug
     )
