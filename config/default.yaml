@@ -32,9 +32,12 @@ model:
   weight_decay: 0
   freeze_backbone: false
   # ── pos_weight for BCE loss ──
-  # When balance_sampling=true with pos_frac_target=0.2, set pos_frac to the
-  # same value so pos_weight = (1-0.2)/0.2 = 4.0 matches the resampled ratio.
-  pos_frac: 0.2
+  # When balance_sampling=true, set pos_frac to match pos_frac_target so that
+  # pos_weight = (1 - pos_frac_target) / pos_frac_target counteracts the
+  # resampling and restores natural class weights in the loss.
+  # Omit (comment out) pos_frac to use unweighted BCE — acceptable when
+  # balance_sampling already corrects the batch-level class ratio.
+  # pos_frac: 0.2   # uncomment to weight loss; value must match pos_frac_target
   dropout: 0.1
   llrd: 0.9
   pooling_mode: "concat"

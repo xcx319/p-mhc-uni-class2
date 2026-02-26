@@ -90,7 +90,8 @@ class BalancedBatchSampler(torch.utils.data.Sampler):
         rank: int = 0,
         num_ranks: int = 1,
     ):
-        self.global_batch_size = batch_size  # total across all ranks
+        self.batch_size = batch_size          # per-rank local batch size
+        self.global_batch_size = batch_size * max(num_ranks, 1)
         self.pos_frac_target = pos_frac_target
         self.seed = seed
         self.rank = rank
@@ -106,10 +107,9 @@ class BalancedBatchSampler(torch.utils.data.Sampler):
         if not self._neg_indices:
             raise ValueError("BalancedBatchSampler: no negative samples found.")
 
-        self.n_pos = max(1, round(batch_size * pos_frac_target))
-        self.n_neg = batch_size - self.n_pos
-        # Per-rank local batch size (what this rank's DataLoader will see)
-        self.batch_size = max(1, batch_size // max(num_ranks, 1))
+        # n_pos / n_neg are defined over the global batch
+        self.n_pos = max(1, round(self.global_batch_size * pos_frac_target))
+        self.n_neg = self.global_batch_size - self.n_pos
 
         if num_batches is None:
             num_batches = math.ceil(len(self._pos_indices) / self.n_pos)
@@ -367,8 +367,8 @@ class PmhcuniDataset(pl.LightningDataModule):
             if rank == 0:
                 print(
                     f"BalancedBatchSampler: {batch_sampler.num_batches} batches/epoch, "
-                    f"global batch={self.batch_size} "
-                    f"(local={batch_sampler.batch_size} × {num_ranks} ranks), "
+                    f"local batch={batch_sampler.batch_size}/GPU × {num_ranks} GPUs "
+                    f"= global {batch_sampler.global_batch_size}, "
                     f"n_pos={batch_sampler.n_pos}, n_neg={batch_sampler.n_neg} per global batch "
                     f"(target pos_frac={self.pos_frac_target:.2f})"
                 )
@@ -792,8 +792,8 @@ class Stage2DataModule(pl.LightningDataModule):
             if rank == 0:
                 print(
                     f"Stage2 BalancedBatchSampler: {batch_sampler.num_batches} batches/epoch, "
-                    f"global batch={self.batch_size} "
-                    f"(local={batch_sampler.batch_size} × {num_ranks} ranks), "
+                    f"local batch={batch_sampler.batch_size}/GPU × {num_ranks} GPUs "
+                    f"= global {batch_sampler.global_batch_size}, "
                     f"n_pos={batch_sampler.n_pos}, n_neg={batch_sampler.n_neg} per global batch "
                     f"(target SA pos_frac={self.pos_frac_target:.2f})"
                 )
