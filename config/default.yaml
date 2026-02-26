@@ -16,6 +16,9 @@ data:
   pos_frac_target: 0.2      # target positive fraction; 0.2 ≈ neg:pos = 4:1
   # steps_per_epoch: null   # if set, num_samples = steps_per_epoch * batch_size
   # Stage-2 combined SA + MA training (uncomment to enable):
+  # Note: Stage-2 uses MIL (winner-takes-all) loss for EL task.
+  #       balance_sampling and pos_frac_target apply to SA samples only.
+  #       use_ba_head is supported; affinity labels are read from sa_path only.
   # sa_path: /path/to/sa_train.csv
   # ma_path: /path/to/ma_train.csv
   # sa_repeat: 3        # repeat each SA sample N times to balance SA:MA ratio
@@ -34,11 +37,17 @@ model:
   pos_frac: 0.2
   dropout: 0.1
   llrd: 0.9
-  pooling_mode: "concat" 
+  pooling_mode: "concat"
+  # ── Multi-task learning (BA head) ──
+  use_ba_head: false          # set true to enable binding-affinity regression head
+  loss_weight_el: 1.0         # scalar weight applied to EL loss
+  loss_weight_ba: 1.0         # scalar weight applied to BA loss
+  ba_loss: "mse"              # BA regression loss: "mse" or "huber"
+  ba_label_transform: "none"  # BA label transform: "none", "log", or "neg_log50k"
 
 trainer:
   max_epochs: 20
-  devices: 1
+  devices: 2
   accelerator: "gpu"
   precision: "bf16-mixed"
   gradient_clip_val: 10.0

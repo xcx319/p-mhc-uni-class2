@@ -56,19 +56,26 @@ class BalancedBatchSampler(torch.utils.data.Sampler):
     the ``torch.multinomial`` 2^24-category limit that causes
     ``WeightedRandomSampler`` to crash on large datasets.
 
-    Supports distributed training (DDP): pass ``rank`` and ``num_ranks`` so
-    each process uses a different random stream.  Also supports
-    ``set_epoch(epoch)`` for reproducible shuffling across epochs (compatible
-    with PyTorch Lightning's automatic call).
+    DDP behaviour: each rank generates the *same* global batch index list
+    (identical seed per epoch), then slices out its own shard of size
+    ``batch_size // num_ranks``.  This mirrors ``DistributedSampler`` so
+    every sample is covered without duplicates across ranks.  The ``rank``
+    and ``num_ranks`` values should be updated before each epoch via
+    ``set_epoch`` (PyTorch Lightning calls this automatically).  Because the
+    sampler already handles distribution, the DataLoader must be created with
+    ``shuffle=False`` and no additional ``DistributedSampler``; inform
+    Lightning by returning the DataLoader with ``use_distributed_sampler=False``
+    or by setting the DataModule's ``_log_hyperparams`` flag (see usage in
+    ``PmhcuniDataset.train_dataloader``).
 
     Args:
         labels: Binary label list/sequence (1 = positive, 0 = negative).
-        batch_size: Total samples per batch.
+        batch_size: *Global* total samples per batch (across all ranks).
         pos_frac_target: Target fraction of positives per batch (default 0.2).
         num_batches: Number of batches (steps) per epoch.  If ``None``,
             defaults to ``ceil(len(labels) / batch_size)``.
         seed: Base random seed.  The effective seed per epoch is
-            ``seed + epoch * num_ranks + rank``.
+            ``seed + epoch``.
         rank: Process rank for distributed training (default 0).
         num_ranks: Total number of processes (default 1).
     """
@@ -83,7 +90,7 @@ class BalancedBatchSampler(torch.utils.data.Sampler):
         rank: int = 0,
         num_ranks: int = 1,
     ):
-        self.batch_size = batch_size
+        self.global_batch_size = batch_size  # total across all ranks
         self.pos_frac_target = pos_frac_target
         self.seed = seed
         self.rank = rank
@@ -101,6 +108,8 @@ class BalancedBatchSampler(torch.utils.data.Sampler):
 
         self.n_pos = max(1, round(batch_size * pos_frac_target))
         self.n_neg = batch_size - self.n_pos
+        # Per-rank local batch size (what this rank's DataLoader will see)
+        self.batch_size = max(1, batch_size // max(num_ranks, 1))
 
         if num_batches is None:
             num_batches = math.ceil(len(self._pos_indices) / self.n_pos)
@@ -117,7 +126,9 @@ class BalancedBatchSampler(torch.utils.data.Sampler):
         return self.num_batches
 
     def __iter__(self):
-        rng = random.Random(self.seed + self._epoch * self.num_ranks + self.rank)
+        # All ranks share the same seed → same global batch order.
+        # Each rank then slices its own contiguous shard from each global batch.
+        rng = random.Random(self.seed + self._epoch)
         # Auto-advance epoch so successive calls without set_epoch still differ
         self._epoch += 1
 
@@ -140,9 +151,13 @@ class BalancedBatchSampler(torch.utils.data.Sampler):
             # Draw n_neg negatives with replacement (large pool, stable supply)
             neg_batch = rng.choices(self._neg_indices, k=self.n_neg)
 
-            batch = pos_batch + neg_batch
-            rng.shuffle(batch)
-            yield batch
+            global_batch = pos_batch + neg_batch
+            rng.shuffle(global_batch)
+
+            # Slice this rank's shard from the global batch
+            start = self.rank * self.batch_size
+            end = start + self.batch_size
+            yield global_batch[start:end]
 
 
 class PmhcuniDataset(pl.LightningDataModule):
@@ -323,17 +338,21 @@ class PmhcuniDataset(pl.LightningDataModule):
         self._train_view = DataView(self._train, self.process, "train")
         self._val_view = DataView(self._val, self.process, "val")
 
+    def _get_ddp_rank_info(self) -> tuple[int, int]:
+        """Return (rank, num_ranks) from the attached Trainer or torch.distributed."""
+        # Prefer the Trainer's global_rank / world_size (set before train_dataloader is called)
+        if self.trainer is not None:
+            return self.trainer.global_rank, self.trainer.world_size
+        try:
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                return torch.distributed.get_rank(), torch.distributed.get_world_size()
+        except Exception:
+            pass
+        return 0, 1
+
     def train_dataloader(self):
         if self.balance_sampling:
-            # Resolve DDP rank / world-size
-            rank = 0
-            num_ranks = 1
-            try:
-                if torch.distributed.is_available() and torch.distributed.is_initialized():
-                    rank = torch.distributed.get_rank()
-                    num_ranks = torch.distributed.get_world_size()
-            except Exception:
-                pass
+            rank, num_ranks = self._get_ddp_rank_info()
 
             batch_sampler = BalancedBatchSampler(
                 labels=self._train_labels,
@@ -345,33 +364,17 @@ class PmhcuniDataset(pl.LightningDataModule):
                 num_ranks=num_ranks,
             )
 
-            # Startup log: epoch size summary
-            print(
-                f"BalancedBatchSampler: {batch_sampler.num_batches} batches/epoch "
-                f"({batch_sampler.num_batches * self.batch_size} samples/epoch), "
-                f"n_pos={batch_sampler.n_pos}, n_neg={batch_sampler.n_neg} per batch "
-                f"(target pos_frac={self.pos_frac_target:.2f})"
-            )
+            if rank == 0:
+                print(
+                    f"BalancedBatchSampler: {batch_sampler.num_batches} batches/epoch, "
+                    f"global batch={self.batch_size} "
+                    f"(local={batch_sampler.batch_size} × {num_ranks} ranks), "
+                    f"n_pos={batch_sampler.n_pos}, n_neg={batch_sampler.n_neg} per global batch "
+                    f"(target pos_frac={self.pos_frac_target:.2f})"
+                )
 
-            # Debug: verify first n_verify batches for target ratio and pos duplicate rate
-            n_verify = min(10, len(batch_sampler))
-            total_pos = total_count = total_pos_drawn = 0
-            seen_pos = set()
-            for idx_batch in itertools.islice(iter(batch_sampler), n_verify):
-                pos_in_batch = [i for i in idx_batch if self._train_labels[i] > 0.5]
-                seen_pos.update(pos_in_batch)
-                total_pos_drawn += len(pos_in_batch)
-                total_pos += len(pos_in_batch)
-                total_count += len(idx_batch)
-            actual_frac = total_pos / max(total_count, 1)
-            repeat_rate = 1.0 - len(seen_pos) / max(total_pos_drawn, 1)
-            print(
-                f"BalancedBatchSampler verify (first {n_verify} batches): "
-                f"actual pos_frac={actual_frac:.3f} (target={self.pos_frac_target:.2f}), "
-                f"pos_repeat_rate={repeat_rate:.3f} "
-                f"({len(seen_pos)}/{max(total_pos_drawn, 1)} unique pos drawn)"
-            )
-
+            # batch_sampler already handles DDP sharding; tell Lightning not to
+            # wrap the DataLoader with an extra DistributedSampler.
             return torch.utils.data.DataLoader(
                 self._train_view,
                 batch_sampler=batch_sampler,
@@ -385,6 +388,7 @@ class PmhcuniDataset(pl.LightningDataModule):
             num_workers=self.num_workers,
             pin_memory=self.pin_memory,
         )
+
 
     def val_dataloader(self):
         return torch.utils.data.DataLoader(
@@ -435,6 +439,11 @@ class BagDataset(torch.utils.data.Dataset):
 
     All bags are zero-padded to ``k_max`` candidates along the K dimension.
 
+    SA records may optionally carry a binding-affinity label (``affinity``
+    column).  When present the value is forwarded as ``affinity`` /
+    ``affinity_mask`` keys in the returned dict so the BA head can be trained
+    jointly.  MA records never carry affinity labels.
+
     Args:
         records: List of dicts with keys ``sequence``, ``mhc``, ``label``.
             For SA records ``mhc`` is a single allele name.
@@ -467,6 +476,9 @@ class BagDataset(torch.utils.data.Dataset):
         self.max_epitope_len = max_epitope_len
         self.is_sa = is_sa
 
+        # Detect whether the source records carry an affinity column (SA only)
+        self._has_affinity: bool = is_sa and bool(records and "affinity" in records[0])
+
         self.samples: list[dict] = []
         for row in records:
             pep = row["sequence"]
@@ -484,7 +496,20 @@ class BagDataset(torch.utils.data.Dataset):
             # Truncate to k_max
             alleles = alleles[:k_max]
             label = float(row.get("lable") if "lable" in row else row.get("label", 1.0))
-            self.samples.append({"sequence": pep, "alleles": alleles, "label": label})
+
+            entry: dict = {"sequence": pep, "alleles": alleles, "label": label}
+
+            # Forward affinity if present (SA only)
+            if self._has_affinity:
+                raw_aff = row.get("affinity", "")
+                if raw_aff and str(raw_aff).strip().lower() not in ("", "nan"):
+                    entry["affinity"] = float(raw_aff)
+                    entry["has_affinity"] = True
+                else:
+                    entry["affinity"] = 0.0
+                    entry["has_affinity"] = False
+
+            self.samples.append(entry)
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -520,12 +545,18 @@ class BagDataset(torch.utils.data.Dataset):
         bag_mask = torch.zeros(self.k_max, dtype=torch.bool)
         bag_mask[:k] = True
 
-        return {
+        result = {
             "sequence_tokens": bag_tokens,          # (k_max, L)
             "bag_mask": bag_mask,                   # (k_max,)
             "label": torch.tensor(label, dtype=torch.float),
             "is_sa": torch.tensor(self.is_sa, dtype=torch.bool),
         }
+
+        if self._has_affinity:
+            result["affinity"] = torch.tensor(sample["affinity"], dtype=torch.float)
+            result["affinity_mask"] = torch.tensor(sample["has_affinity"], dtype=torch.bool)
+
+        return result
 
 
 class CombinedBagDataset(torch.utils.data.Dataset):
@@ -572,13 +603,24 @@ def bag_collate_fn(batch: list[dict]) -> dict:
         bag_mask        : BoolTensor  (B, K_max)
         label           : FloatTensor (B,)
         is_sa           : BoolTensor  (B,)
+        affinity        : FloatTensor (B,)   — only if any sample has affinity
+        affinity_mask   : BoolTensor  (B,)   — only if any sample has affinity
     """
-    return {
+    result = {
         "sequence_tokens": torch.stack([s["sequence_tokens"] for s in batch]),
         "bag_mask": torch.stack([s["bag_mask"] for s in batch]),
         "label": torch.stack([s["label"] for s in batch]),
         "is_sa": torch.stack([s["is_sa"] for s in batch]),
     }
+    # Include affinity fields only when at least one sample carries them
+    if any("affinity" in s for s in batch):
+        result["affinity"] = torch.stack([
+            s.get("affinity", torch.tensor(0.0)) for s in batch
+        ])
+        result["affinity_mask"] = torch.stack([
+            s.get("affinity_mask", torch.tensor(False)) for s in batch
+        ])
+    return result
 
 
 class Stage2DataModule(pl.LightningDataModule):
@@ -591,7 +633,7 @@ class Stage2DataModule(pl.LightningDataModule):
     Validation uses the SA split only (standard per-allele AP metric).
 
     Args:
-        sa_path: Path to SA CSV (columns: sequence, mhc, label).
+        sa_path: Path to SA CSV (columns: sequence, mhc, label[, affinity]).
         ma_path: Path to MA CSV (columns: sequence, mhc [comma-sep list], label).
         allele_sequences: Ordered dict mapping allele name → pseudo-sequence.
         batch_size: Batch size.
@@ -601,6 +643,12 @@ class Stage2DataModule(pl.LightningDataModule):
         max_epitope_len: Maximum peptide length.
         sa_repeat: SA upsampling factor (each SA sample repeated this many times).
         k_max: Maximum number of candidate alleles per bag.
+        balance_sampling: If True, use :class:`BalancedBatchSampler` to keep
+            approximately ``pos_frac_target`` SA positives per batch.  MA
+            samples are added to every batch unchanged on top of the balanced
+            SA draws.  Has no effect on validation.
+        pos_frac_target: Target positive fraction for SA samples when
+            ``balance_sampling=True`` (default 0.2).
     """
 
     def __init__(
@@ -615,6 +663,8 @@ class Stage2DataModule(pl.LightningDataModule):
         max_epitope_len: int = 15,
         sa_repeat: int = 1,
         k_max: int = 6,
+        balance_sampling: bool = False,
+        pos_frac_target: float = 0.2,
     ):
         super().__init__()
         self.batch_size = batch_size
@@ -624,6 +674,8 @@ class Stage2DataModule(pl.LightningDataModule):
         self.max_epitope_len = max_epitope_len
         self.sa_repeat = sa_repeat
         self.k_max = k_max
+        self.balance_sampling = balance_sampling
+        self.pos_frac_target = pos_frac_target
 
         self.tokenizer = EsmSequenceTokenizer()
         self.allele_sequences = allele_sequences
@@ -649,8 +701,22 @@ class Stage2DataModule(pl.LightningDataModule):
             if min_epitope_len <= len(s["sequence"]) <= max_epitope_len
         ]
 
+        # ── Label column detection (handle 'lable' typo) ──
+        _lbl_col = "lable" if self._sa_train and "lable" in self._sa_train[0] else "label"
+        self._sa_train_labels: list[float] = [
+            float(s.get(_lbl_col) or s.get("label") or 0.0)
+            for s in self._sa_train
+        ]
+
+        n_pos = sum(1 for l in self._sa_train_labels if l > 0.5)
+        n_neg = len(self._sa_train_labels) - n_pos
+        pos_frac_real = n_pos / max(len(self._sa_train_labels), 1)
         print(f"Stage2 SA train: {len(self._sa_train)}, val: {len(self._sa_val)}")
         print(f"Stage2 MA train: {len(self._ma_train)}")
+        print(f"Stage2 SA label dist: pos={n_pos}, neg={n_neg}, "
+              f"pos_frac={pos_frac_real:.4f}")
+        if balance_sampling:
+            print(f"Stage2 balance_sampling enabled: target pos_frac={pos_frac_target:.2f}")
 
         # ── Allele group map (for SA validation metrics) ──
         self.group_map = OrderedDict(
@@ -688,7 +754,57 @@ class Stage2DataModule(pl.LightningDataModule):
             max_epitope_len=self.max_epitope_len,
         )
 
+    def _get_ddp_rank_info(self) -> tuple[int, int]:
+        """Return (rank, num_ranks) from the attached Trainer or torch.distributed."""
+        if self.trainer is not None:
+            return self.trainer.global_rank, self.trainer.world_size
+        try:
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                return torch.distributed.get_rank(), torch.distributed.get_world_size()
+        except Exception:
+            pass
+        return 0, 1
+
     def train_dataloader(self):
+        if self.balance_sampling:
+            # Build a label list aligned with CombinedBagDataset's flat index.
+            # CombinedBagDataset._items is [(source, orig_idx), ...]:
+            #   SA entries → use sa_train_ds label; MA entries → placeholder 1.0
+            combined_labels: list[float] = []
+            sa_ds = self._train_ds.sa_dataset
+            for source, i in self._train_ds._items:
+                if source == "sa":
+                    combined_labels.append(sa_ds.samples[i]["label"])
+                else:
+                    # MA samples are always treated as positives for sampling purposes
+                    combined_labels.append(1.0)
+
+            rank, num_ranks = self._get_ddp_rank_info()
+
+            batch_sampler = BalancedBatchSampler(
+                labels=combined_labels,
+                batch_size=self.batch_size,
+                pos_frac_target=self.pos_frac_target,
+                seed=42,
+                rank=rank,
+                num_ranks=num_ranks,
+            )
+            if rank == 0:
+                print(
+                    f"Stage2 BalancedBatchSampler: {batch_sampler.num_batches} batches/epoch, "
+                    f"global batch={self.batch_size} "
+                    f"(local={batch_sampler.batch_size} × {num_ranks} ranks), "
+                    f"n_pos={batch_sampler.n_pos}, n_neg={batch_sampler.n_neg} per global batch "
+                    f"(target SA pos_frac={self.pos_frac_target:.2f})"
+                )
+            # batch_sampler already handles DDP sharding
+            return torch.utils.data.DataLoader(
+                self._train_ds,
+                batch_sampler=batch_sampler,
+                num_workers=self.num_workers,
+                pin_memory=self.pin_memory,
+                collate_fn=bag_collate_fn,
+            )
         return torch.utils.data.DataLoader(
             self._train_ds,
             batch_size=self.batch_size,

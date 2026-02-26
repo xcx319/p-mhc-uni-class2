@@ -248,6 +248,20 @@ class PmhcuniModel(pl.LightningModule):
             group_map = OrderedDict()
         self.el_avgp = GroupAveragePrecision(groups=group_map)
 
+        # Flag set by training.py; consumed in configure_model()
+        self._use_compile: bool = False
+
+    def configure_model(self) -> None:
+        """
+        Called by Lightning after DDP wrapping but before the first forward pass.
+        ``torch.compile`` must be applied here (not in ``__init__``) so that
+        DDP can wrap the original module first, and compilation sees the
+        already-distributed module.
+        """
+        if self._use_compile:
+            self.backbone = torch.compile(self.backbone)  # type: ignore[assignment]
+            self._use_compile = False  # guard against double-compile on reload
+
     @property
     def tokenizer(self) -> EsmSequenceTokenizer:
         return self.backbone.tokenizer
@@ -494,10 +508,34 @@ class PmhcuniModel(pl.LightningModule):
 
     def training_step(self, batch: dict, batch_idx: int) -> torch.Tensor:
         if "bag_mask" in batch:
-            # Stage-2: MIL winner-takes-all for MA; direct BCE for SA (EL task)
-            loss = self._mil_loss(batch)
-            self.log("train/loss", loss, prog_bar=True)
-            return loss
+            # Stage-2: MIL winner-takes-all EL loss (SA + MA combined)
+            el_loss = self._mil_loss(batch)
+            total_loss = self.loss_weight_el * el_loss
+
+            # BA loss: only SA samples may carry affinity labels;
+            # MA samples never have affinity, so affinity_mask is False for them.
+            ba_loss = torch.tensor(0.0, device=self.device, dtype=el_loss.dtype)
+            if self.use_ba_head and "affinity" in batch:
+                affinity_mask = batch.get(
+                    "affinity_mask",
+                    torch.ones(batch["affinity"].shape[0], dtype=torch.bool, device=self.device),
+                )
+                # Further restrict to SA samples only (MA never carry affinity)
+                sa_affinity_mask = affinity_mask & batch["is_sa"]
+                if sa_affinity_mask.any():
+                    # BA head operates on flat features; run a dedicated forward
+                    # for the masked SA samples only (no bag dimension needed)
+                    sa_tokens = batch["sequence_tokens"][sa_affinity_mask, 0, :]  # (n, L)
+                    ba_feats = self.extract_features(sa_tokens)
+                    ba_logits = self.ba_head(ba_feats)
+                    ba_label = self._transform_ba_label(batch["affinity"][sa_affinity_mask])
+                    ba_loss = self.compute_ba_loss(ba_logits, ba_label)
+                    total_loss = total_loss + self.loss_weight_ba * ba_loss
+
+            self.log("train/el_loss", el_loss, prog_bar=True)
+            self.log("train/ba_loss", ba_loss, prog_bar=True)
+            self.log("train/loss", total_loss, prog_bar=True)
+            return total_loss
 
         # Stage-1 / BA training: compute shared features once
         feats = self.extract_features(batch["sequence_tokens"])
@@ -527,7 +565,8 @@ class PmhcuniModel(pl.LightningModule):
             el_logits = self.classifier(feats)
             el_loss = self.compute_loss(el_logits, batch["label"])
             total_loss = total_loss + self.loss_weight_el * el_loss
-            self.log("train/el_loss", el_loss)
+        else:
+            el_loss = torch.tensor(0.0, device=self.device, dtype=feats.dtype)
 
         # BA loss: only over samples with a valid affinity label (affinity_mask == True)
         if has_ba:
@@ -536,8 +575,11 @@ class PmhcuniModel(pl.LightningModule):
             ba_label = self._transform_ba_label(batch["affinity"][affinity_mask])
             ba_loss = self.compute_ba_loss(ba_logits, ba_label)
             total_loss = total_loss + self.loss_weight_ba * ba_loss
-            self.log("train/ba_loss", ba_loss)
+        else:
+            ba_loss = torch.tensor(0.0, device=self.device, dtype=feats.dtype)
 
+        self.log("train/el_loss", el_loss, prog_bar=True)
+        self.log("train/ba_loss", ba_loss, prog_bar=True)
         self.log("train/loss", total_loss, prog_bar=True)
         return total_loss
 

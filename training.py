@@ -73,10 +73,9 @@ def build_datamodule(data_cfg: dict, allele_sequences: dict):
 
     if sa_path and ma_path:
         # Stage-2: combined SA + MA training
-        # Remove Stage-1-only balance sampling keys
-        data_cfg.pop("balance_sampling", None)
-        data_cfg.pop("pos_frac_target", None)
+        # Remove Stage-1-only keys that Stage2DataModule does not accept
         data_cfg.pop("steps_per_epoch", None)
+        # balance_sampling and pos_frac_target are forwarded to Stage2DataModule
         dataset = Stage2DataModule(
             sa_path=sa_path,
             ma_path=ma_path,
@@ -157,6 +156,10 @@ def build_trainer(trainer_cfg: dict, output_dir: str, debug: bool = False):
     )
     trainer_cfg.setdefault("callbacks", []).append(checkpoint_cb)
     trainer_cfg["default_root_dir"] = output_dir
+    # BalancedBatchSampler handles DDP sharding internally; prevent Lightning from
+    # wrapping the DataLoader with an extra DistributedSampler which would conflict
+    # with the custom batch_sampler.
+    trainer_cfg["use_distributed_sampler"] = False
 
     return pl.Trainer(**trainer_cfg)
 
@@ -184,8 +187,9 @@ def main():
     model = build_model(
         config.get("model", {}), allele_sequences, args.resume
     )
-    if not args.debug:
-        model.backbone = torch.compile(model.backbone)
+    # torch.compile is applied inside PmhcuniModel.configure_model(),
+    # which Lightning calls after DDP wrapping — see model.py.
+    model._use_compile = not args.debug
 
     trainer = build_trainer(
         config.get("trainer", {}), args.output, args.debug
