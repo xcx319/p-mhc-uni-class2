@@ -24,7 +24,7 @@ from esm.tokenization import EsmSequenceTokenizer
 # HLA pseudo-sequence definitions (minimal example)
 # In practice, import from your own allele sequence file.
 # ──────────────────────────────────────────────────
-MIN_LEN = 180  # pseudo-sequence truncation length
+MIN_LEN = 180  # pseudo-sequence truncation length per chain
 
 
 class DataView:
@@ -224,12 +224,6 @@ class PmhcuniDataset(pl.LightningDataModule):
 
         # ── Allele info ──
         self.allele_sequences = allele_sequences
-        self.group_map = OrderedDict(
-            (i, k) for i, k in enumerate(allele_sequences.keys())
-        )
-        self.group_map_inv = OrderedDict(
-            (k, i) for i, k in self.group_map.items()
-        )
 
         # ── Load & filter data ──
         with open(path, "r") as f:
@@ -239,6 +233,35 @@ class PmhcuniDataset(pl.LightningDataModule):
             s for s in raw
             if min_epitope_len <= len(s["sequence"]) <= max_epitope_len
         ]
+
+        # ── Auto-detect MHC class II two-chain mode ──
+        # Two-chain mode is activated when MHC names use "alpha/beta" format
+        # or when the allele_sequences dict contains "<name> alpha" / "<name> beta" entries.
+        mhc_names = list(OrderedDict.fromkeys(s["mhc"] for s in raw))
+        use_two_chain = any("/" in name for name in mhc_names)
+        if not use_two_chain:
+            for name in mhc_names:
+                if (
+                    f"{name} alpha" in self.allele_sequences
+                    and f"{name} beta" in self.allele_sequences
+                ):
+                    use_two_chain = True
+                    break
+
+        self.max_mhc_tokens = (2 * MIN_LEN + 1) if use_two_chain else MIN_LEN
+
+        # Map MHC groups for metrics
+        if use_two_chain:
+            self.group_map = OrderedDict((i, k) for i, k in enumerate(mhc_names))
+        elif self.allele_sequences:
+            self.group_map = OrderedDict(
+                (i, k) for i, k in enumerate(self.allele_sequences.keys())
+            )
+        else:
+            self.group_map = OrderedDict((i, k) for i, k in enumerate(mhc_names))
+        self.group_map_inv = OrderedDict(
+            (k, i) for i, k in self.group_map.items()
+        )
 
         # Detect EL label column: 'lable' (user convention) takes priority, then 'label'
         self._label_col: str = "lable" if raw and "lable" in raw[0] else "label"
@@ -276,11 +299,54 @@ class PmhcuniDataset(pl.LightningDataModule):
         encoded = self.tokenizer.encode(seq, add_special_tokens = add_special_tokens)
         return encoded
 
+    def _get_chain_sequence(self, chain_name: str) -> str:
+        """Resolve a single MHC chain sequence by name."""
+        if chain_name in self.allele_sequences:
+            return self.allele_sequences[chain_name][:MIN_LEN]
+
+        if not chain_name.startswith("HLA-"):
+            prefixed = f"HLA-{chain_name}"
+            if prefixed in self.allele_sequences:
+                return self.allele_sequences[prefixed][:MIN_LEN]
+
+        raise KeyError(
+            f"Chain '{chain_name}' not found in allele_sequences. "
+            "Please verify the sequences CSV includes this allele."
+        )
+
+    def _build_mhc_tokens(self, mhc_name: str) -> list[int]:
+        """Build MHC token sequence, supporting class II two-chain concatenation."""
+        if "/" in mhc_name:
+            chain_a, chain_b = [c.strip() for c in mhc_name.split("/", 1)]
+            chain_a_seq = self._get_chain_sequence(chain_a)
+            chain_b_seq = self._get_chain_sequence(chain_b)
+            chain_a_tokens = self._tokenize_sequence(chain_a_seq, add_special_tokens=False)
+            chain_b_tokens = self._tokenize_sequence(chain_b_seq, add_special_tokens=False)
+            return chain_a_tokens + [self.chain_break_id] + chain_b_tokens
+
+        if mhc_name in self.allele_sequences:
+            mhc_seq = self.allele_sequences[mhc_name][:MIN_LEN]
+            return self._tokenize_sequence(mhc_seq, add_special_tokens=False)
+
+        alpha_key = f"{mhc_name} alpha"
+        beta_key = f"{mhc_name} beta"
+        if alpha_key in self.allele_sequences and beta_key in self.allele_sequences:
+            alpha_seq = self._get_chain_sequence(alpha_key)
+            beta_seq = self._get_chain_sequence(beta_key)
+            alpha_tokens = self._tokenize_sequence(alpha_seq, add_special_tokens=False)
+            beta_tokens = self._tokenize_sequence(beta_seq, add_special_tokens=False)
+            return alpha_tokens + [self.chain_break_id] + beta_tokens
+
+        raise KeyError(
+            f"MHC '{mhc_name}' not found in allele_sequences. "
+            "Provide matching sequences or use paired chain names."
+        )
+
     def process(self, sample: dict, split: str) -> dict:
         pep_seq = sample["sequence"]
         mhc_name = sample["mhc"]
-        #print(self.allele_sequences)
-        mhc_seq = self.allele_sequences[mhc_name][:MIN_LEN]
+
+        mhc_tokens = self._build_mhc_tokens(mhc_name)
 
         # EL label: use detected column ('lable' or 'label'), with explicit None fallback
         raw_label = sample.get(self._label_col)
@@ -291,9 +357,12 @@ class PmhcuniDataset(pl.LightningDataModule):
         # Tokenize peptide
         # Pad all peptides to same max length for batching
         max_len = self.max_epitope_len
-        # Tokenizer adds BOS + seq + EOS, so total length = max_len + 2
         pep_tokens = self._tokenize_sequence(pep_seq, add_special_tokens = False)
-        mhc_tokens = self._tokenize_sequence(mhc_seq, add_special_tokens = False)
+        mhc_tokens = list(mhc_tokens)
+        if len(mhc_tokens) > self.max_mhc_tokens:
+            mhc_tokens = mhc_tokens[: self.max_mhc_tokens]
+        else:
+            mhc_tokens = mhc_tokens + [self.pad_id] * (self.max_mhc_tokens - len(mhc_tokens))
 
         pad_len = max_len - len(pep_seq)
 
@@ -404,19 +473,97 @@ class PmhcuniDataset(pl.LightningDataModule):
 # Stage-2: Multi-Allele (MA) bag datasets + combined DataModule
 # ──────────────────────────────────────────────────────────────────────────────
 
+def _get_chain_sequence_standalone(
+    chain_name: str,
+    allele_sequences: OrderedDict[str, str],
+) -> str:
+    """Resolve a single MHC chain sequence by name (standalone version)."""
+    if chain_name in allele_sequences:
+        return allele_sequences[chain_name][:MIN_LEN]
+    if not chain_name.startswith("HLA-"):
+        prefixed = f"HLA-{chain_name}"
+        if prefixed in allele_sequences:
+            return allele_sequences[prefixed][:MIN_LEN]
+    raise KeyError(
+        f"Chain '{chain_name}' not found in allele_sequences."
+    )
+
+
+def _build_mhc_tokens_standalone(
+    mhc_name: str,
+    allele_sequences: OrderedDict[str, str],
+    tokenizer: EsmSequenceTokenizer,
+    chain_break_id: int,
+) -> list[int]:
+    """Build MHC token sequence, supporting class II two-chain concatenation (standalone)."""
+    if "/" in mhc_name:
+        chain_a, chain_b = [c.strip() for c in mhc_name.split("/", 1)]
+        chain_a_seq = _get_chain_sequence_standalone(chain_a, allele_sequences)
+        chain_b_seq = _get_chain_sequence_standalone(chain_b, allele_sequences)
+        chain_a_tokens = tokenizer.encode(chain_a_seq, add_special_tokens=False)
+        chain_b_tokens = tokenizer.encode(chain_b_seq, add_special_tokens=False)
+        return chain_a_tokens + [chain_break_id] + chain_b_tokens
+
+    if mhc_name in allele_sequences:
+        mhc_seq = allele_sequences[mhc_name][:MIN_LEN]
+        return tokenizer.encode(mhc_seq, add_special_tokens=False)
+
+    alpha_key = f"{mhc_name} alpha"
+    beta_key = f"{mhc_name} beta"
+    if alpha_key in allele_sequences and beta_key in allele_sequences:
+        alpha_seq = _get_chain_sequence_standalone(alpha_key, allele_sequences)
+        beta_seq = _get_chain_sequence_standalone(beta_key, allele_sequences)
+        alpha_tokens = tokenizer.encode(alpha_seq, add_special_tokens=False)
+        beta_tokens = tokenizer.encode(beta_seq, add_special_tokens=False)
+        return alpha_tokens + [chain_break_id] + beta_tokens
+
+    raise KeyError(
+        f"MHC '{mhc_name}' not found in allele_sequences."
+    )
+
+
+def _detect_two_chain(
+    mhc_names: list[str],
+    allele_sequences: OrderedDict[str, str],
+) -> bool:
+    """Detect whether MHC names require two-chain (class II) mode."""
+    if any("/" in name for name in mhc_names):
+        return True
+    for name in mhc_names:
+        if (
+            f"{name} alpha" in allele_sequences
+            and f"{name} beta" in allele_sequences
+        ):
+            return True
+    return False
+
+
 def _encode_pair(
     pep_seq: str,
-    mhc_seq: str,
+    mhc_name: str,
+    allele_sequences: OrderedDict[str, str],
     tokenizer: EsmSequenceTokenizer,
     cls_id: int,
     chain_break_id: int,
     eos_id: int,
     pad_id: int,
     max_epitope_len: int,
+    max_mhc_tokens: int,
 ) -> torch.Tensor:
-    """Encode a (peptide, MHC) pair into a fixed-length token tensor."""
+    """Encode a (peptide, MHC) pair into a fixed-length token tensor.
+
+    Supports MHC class II two-chain alleles (alpha/beta or "<name> alpha"/"<name> beta").
+    """
     pep_tokens = tokenizer.encode(pep_seq, add_special_tokens=False)
-    mhc_tokens = tokenizer.encode(mhc_seq[:MIN_LEN], add_special_tokens=False)
+    mhc_tokens = _build_mhc_tokens_standalone(
+        mhc_name, allele_sequences, tokenizer, chain_break_id,
+    )
+    # Truncate or pad MHC tokens to max_mhc_tokens
+    if len(mhc_tokens) > max_mhc_tokens:
+        mhc_tokens = mhc_tokens[:max_mhc_tokens]
+    else:
+        mhc_tokens = mhc_tokens + [pad_id] * (max_mhc_tokens - len(mhc_tokens))
+
     pad_len = max_epitope_len - len(pep_seq)
     full_seq = (
         [cls_id]
@@ -479,6 +626,31 @@ class BagDataset(torch.utils.data.Dataset):
         # Detect whether the source records carry an affinity column (SA only)
         self._has_affinity: bool = is_sa and bool(records and "affinity" in records[0])
 
+        # Auto-detect two-chain mode for class II MHC
+        all_mhc_names: list[str] = []
+        for row in records:
+            if is_sa:
+                all_mhc_names.append(row["mhc"].strip())
+            else:
+                all_mhc_names.extend(a.strip() for a in row["mhc"].split(","))
+        all_mhc_names = list(OrderedDict.fromkeys(all_mhc_names))
+        use_two_chain = _detect_two_chain(all_mhc_names, allele_sequences)
+        self.max_mhc_tokens = (2 * MIN_LEN + 1) if use_two_chain else MIN_LEN
+
+        def _allele_known(name: str) -> bool:
+            """Check if an allele name can be resolved in allele_sequences."""
+            if name in allele_sequences:
+                return True
+            if "/" in name:
+                parts = [c.strip() for c in name.split("/", 1)]
+                return all(
+                    c in allele_sequences or f"HLA-{c}" in allele_sequences
+                    for c in parts
+                )
+            if f"{name} alpha" in allele_sequences and f"{name} beta" in allele_sequences:
+                return True
+            return False
+
         self.samples: list[dict] = []
         for row in records:
             pep = row["sequence"]
@@ -490,7 +662,7 @@ class BagDataset(torch.utils.data.Dataset):
             else:
                 alleles_raw = [a.strip() for a in row["mhc"].split(",")]
             # Keep only alleles present in allele_sequences
-            alleles = [a for a in alleles_raw if a in allele_sequences]
+            alleles = [a for a in alleles_raw if _allele_known(a)]
             if not alleles:
                 continue
             # Truncate to k_max
@@ -524,12 +696,13 @@ class BagDataset(torch.utils.data.Dataset):
         # Build per-candidate token tensors: (K, L)
         candidate_tokens = []
         for allele in alleles:
-            mhc_seq = self.allele_sequences[allele]
             tokens = _encode_pair(
-                pep_seq, mhc_seq,
+                pep_seq, allele,
+                self.allele_sequences,
                 self.tokenizer,
                 self.cls_id, self.chain_break_id, self.eos_id, self.pad_id,
                 self.max_epitope_len,
+                self.max_mhc_tokens,
             )
             candidate_tokens.append(tokens)
 
@@ -719,9 +892,19 @@ class Stage2DataModule(pl.LightningDataModule):
             print(f"Stage2 balance_sampling enabled: target pos_frac={pos_frac_target:.2f}")
 
         # ── Allele group map (for SA validation metrics) ──
-        self.group_map = OrderedDict(
-            (i, k) for i, k in enumerate(allele_sequences.keys())
-        )
+        # Collect unique MHC names from SA data for group mapping
+        sa_mhc_names = list(OrderedDict.fromkeys(
+            s["mhc"].strip() for s in sa_filtered
+        ))
+        use_two_chain = _detect_two_chain(sa_mhc_names, allele_sequences)
+        if use_two_chain:
+            self.group_map = OrderedDict((i, k) for i, k in enumerate(sa_mhc_names))
+        elif allele_sequences:
+            self.group_map = OrderedDict(
+                (i, k) for i, k in enumerate(allele_sequences.keys())
+            )
+        else:
+            self.group_map = OrderedDict((i, k) for i, k in enumerate(sa_mhc_names))
         self.group_map_inv = OrderedDict(
             (k, i) for i, k in self.group_map.items()
         )
@@ -845,11 +1028,29 @@ class _SaValDataset(torch.utils.data.Dataset):
         self.eos_id = tokenizer.eos_token_id
         self.chain_break_id = tokenizer.chain_break_token_id
 
+        # Auto-detect two-chain mode
+        all_mhc = list(OrderedDict.fromkeys(r["mhc"].strip() for r in records))
+        use_two_chain = _detect_two_chain(all_mhc, allele_sequences)
+        self.max_mhc_tokens = (2 * MIN_LEN + 1) if use_two_chain else MIN_LEN
+
+        def _allele_known(name: str) -> bool:
+            if name in allele_sequences:
+                return True
+            if "/" in name:
+                parts = [c.strip() for c in name.split("/", 1)]
+                return all(
+                    c in allele_sequences or f"HLA-{c}" in allele_sequences
+                    for c in parts
+                )
+            if f"{name} alpha" in allele_sequences and f"{name} beta" in allele_sequences:
+                return True
+            return False
+
         self.samples = [
             r for r in records
             if (
                 min_epitope_len <= len(r["sequence"]) <= max_epitope_len
-                and r["mhc"].strip() in allele_sequences
+                and _allele_known(r["mhc"].strip())
             )
         ]
 
@@ -860,15 +1061,16 @@ class _SaValDataset(torch.utils.data.Dataset):
         row = self.samples[idx]
         pep_seq = row["sequence"]
         mhc_name = row["mhc"].strip()
-        mhc_seq = self.allele_sequences[mhc_name]
         # Support 'lable' spelling (user convention) with 'label' fallback
         label = float(row.get("lable") if "lable" in row else row["label"])
 
         tokens = _encode_pair(
-            pep_seq, mhc_seq,
+            pep_seq, mhc_name,
+            self.allele_sequences,
             self.tokenizer,
             self.cls_id, self.chain_break_id, self.eos_id, self.pad_id,
             self.max_epitope_len,
+            self.max_mhc_tokens,
         )
         group_idx = self.group_map_inv.get(mhc_name, -1)
         return {

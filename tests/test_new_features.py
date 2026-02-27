@@ -565,3 +565,133 @@ def test_mil_loss_backward():
 
     assert model.weight.grad is not None, "weight.grad must not be None after backward"
     assert model.weight.grad.abs().sum().item() > 0, "weight.grad must be non-zero"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MHC Class II two-chain support
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Mock class II allele sequences: alpha and beta chains keyed separately
+ALLELE_SEQS_CLASS2_SPLIT = OrderedDict({
+    "HLA-DRA*01:01 alpha": "MAVMAPRTLLLLLSGALALTQTWA" + "A" * 10,
+    "HLA-DRA*01:01 beta": "MRVTAPRTLLLLSGALALTETWAG" + "A" * 10,
+    "HLA-DRB1*01:01 alpha": "MAVMAPRTLLLLLSGALALTQTWB" + "A" * 10,
+    "HLA-DRB1*01:01 beta": "MRVTAPRTLLLLSGALALTETWAC" + "A" * 10,
+})
+
+# Mock class II allele sequences: slash-separated chain names
+ALLELE_SEQS_CLASS2_SLASH = OrderedDict({
+    "HLA-DRA*01:01": "MAVMAPRTLLLLLSGALALTQTWA" + "A" * 10,
+    "DRB1*01:01": "MRVTAPRTLLLLSGALALTETWAG" + "A" * 10,
+    "HLA-DRA*01:02": "MAVMAPRTLLLLLSGALALTQTWB" + "A" * 10,
+    "DRB1*01:02": "MRVTAPRTLLLLSGALALTETWAC" + "A" * 10,
+})
+
+
+def test_pmhcuni_dataset_class2_split_keys():
+    """PmhcuniDataset auto-detects class II '<name> alpha'/'<name> beta' keys."""
+    from pmhcuni.data import PmhcuniDataset
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = os.path.join(tmpdir, "data.csv")
+        _write_csv(path, [
+            {"sequence": "SIINFEKL", "mhc": "HLA-DRA*01:01", "label": "1"},
+            {"sequence": "GILGFVFTL", "mhc": "HLA-DRA*01:01", "label": "0"},
+        ] * 25, fieldnames=["sequence", "mhc", "label"])
+
+        dm = PmhcuniDataset(
+            path=path,
+            allele_sequences=ALLELE_SEQS_CLASS2_SPLIT,
+            batch_size=4,
+            num_workers=0,
+        )
+        # Two-chain mode: max_mhc_tokens = 2 * MIN_LEN + 1
+        from pmhcuni.data import MIN_LEN
+        assert dm.max_mhc_tokens == 2 * MIN_LEN + 1
+        dm.setup()
+        batch = next(iter(dm.train_dataloader()))
+        assert "sequence_tokens" in batch
+        assert batch["sequence_tokens"].ndim == 2
+        # All sequences in the batch should have the same length
+        assert batch["sequence_tokens"].shape[1] > 0
+
+
+def test_pmhcuni_dataset_class2_slash_format():
+    """PmhcuniDataset handles 'alpha/beta' slash-separated MHC names."""
+    from pmhcuni.data import PmhcuniDataset
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = os.path.join(tmpdir, "data.csv")
+        _write_csv(path, [
+            {"sequence": "SIINFEKL", "mhc": "HLA-DRA*01:01/DRB1*01:01", "label": "1"},
+            {"sequence": "GILGFVFTL", "mhc": "HLA-DRA*01:01/DRB1*01:02", "label": "0"},
+        ] * 25, fieldnames=["sequence", "mhc", "label"])
+
+        dm = PmhcuniDataset(
+            path=path,
+            allele_sequences=ALLELE_SEQS_CLASS2_SLASH,
+            batch_size=4,
+            num_workers=0,
+        )
+        from pmhcuni.data import MIN_LEN
+        assert dm.max_mhc_tokens == 2 * MIN_LEN + 1
+        dm.setup()
+        batch = next(iter(dm.train_dataloader()))
+        assert "sequence_tokens" in batch
+        assert batch["sequence_tokens"].ndim == 2
+
+
+def test_build_mhc_tokens_standalone_slash():
+    """_build_mhc_tokens_standalone handles slash-separated names correctly."""
+    from pmhcuni.data import _build_mhc_tokens_standalone
+    from esm.tokenization import EsmSequenceTokenizer
+
+    tokenizer = EsmSequenceTokenizer()
+    chain_break_id = tokenizer.chain_break_token_id
+
+    tokens = _build_mhc_tokens_standalone(
+        "HLA-DRA*01:01/DRB1*01:01",
+        ALLELE_SEQS_CLASS2_SLASH,
+        tokenizer,
+        chain_break_id,
+    )
+    # Tokens should contain a chain_break_id in the middle
+    assert chain_break_id in tokens
+    assert isinstance(tokens, list)
+
+
+def test_build_mhc_tokens_standalone_split_keys():
+    """_build_mhc_tokens_standalone handles '<name> alpha'/'<name> beta' format."""
+    from pmhcuni.data import _build_mhc_tokens_standalone
+    from esm.tokenization import EsmSequenceTokenizer
+
+    tokenizer = EsmSequenceTokenizer()
+    chain_break_id = tokenizer.chain_break_token_id
+
+    tokens = _build_mhc_tokens_standalone(
+        "HLA-DRA*01:01",
+        ALLELE_SEQS_CLASS2_SPLIT,
+        tokenizer,
+        chain_break_id,
+    )
+    assert chain_break_id in tokens
+
+
+def test_detect_two_chain():
+    """_detect_two_chain correctly identifies class II alleles."""
+    from pmhcuni.data import _detect_two_chain
+
+    # Slash format
+    assert _detect_two_chain(["HLA-DRA*01:01/DRB1*01:01"], {}) is True
+
+    # Split keys format
+    assert _detect_two_chain(
+        ["HLA-DRA*01:01"],
+        ALLELE_SEQS_CLASS2_SPLIT,
+    ) is True
+
+    # Class I (single chain, direct key)
+    assert _detect_two_chain(
+        ["HLA-A0201"],
+        ALLELE_SEQS,
+    ) is False

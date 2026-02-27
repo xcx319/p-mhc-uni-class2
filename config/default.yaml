@@ -2,7 +2,7 @@ project: pmhcuni
 
 data:
   path: /home/xucx/data/p-mhc-uni/datasets/combined_sa_train.csv
-  allele_sequences: /home/xucx/data/p-mhc-uni/datasets/seqs_normalized.csv
+  allele_sequences: /home/xucx/data/p-mhc-uni/datasets/mhc_class2_sequences.csv
   batch_size: 64
   num_workers: 2
   min_epitope_len: 8
